@@ -120,6 +120,7 @@ struct SCIP_HeurData
    SCIP_Real             lastlpobjinfeas;    /**< last LP objective where the sub-MIP was run to proven infeasibility */
    SCIP_Real             minfixingrate;      /**< required percentage of fixed integer variables in sub-MIP to run     */
    SCIP_Real             nodelimit;          /**< the nodelimit employed in the current sub-SCIP, for the event handler*/
+   SCIP_Longint          lpiterlimit;        /**< LP iteration limit employed in the current sub-SCIP, for the event handler */
    SCIP_Real             lplimfac;           /**< factor by which the limit on the number of LP depends on the node limit */
    SCIP_Bool             uselprows;          /**< should subproblem be created out of the rows in the LP rows?      */
    SCIP_Bool             copycuts;           /**< if uselprows == FALSE, should all active cuts from cutpool be copied
@@ -471,7 +472,16 @@ SCIP_RETCODE setSubscipLimits(
    assert(nodelimit > SCIPgetNNodes(subscip));
 
    SCIP_CALL( SCIPsetLongintParam(subscip, "limits/nodes", nodelimit) );
-   heurdata->nodelimit = nodelimit;
+   heurdata->nodelimit = (SCIP_Real)nodelimit;
+   {
+      SCIP_Longint runnodes = nodelimit - SCIPgetNNodes(subscip);
+      SCIP_Longint runiters = (runnodes >= SCIP_LONGINT_MAX / 200LL)
+         ? SCIP_LONGINT_MAX : MAX(50000LL, 200LL * runnodes);
+      SCIP_Longint curiters = SCIPgetNLPIterations(subscip);
+
+      heurdata->lpiterlimit = (curiters > SCIP_LONGINT_MAX - runiters)
+         ? SCIP_LONGINT_MAX : curiters + runiters;
+   }
 
    /* set also the other two limits */
    SCIP_CALL( SCIPsetRealParam(subscip, "limits/time", timelimit) );
@@ -721,9 +731,11 @@ SCIP_DECL_EVENTEXEC(eventExecLpface)
    assert(heurdata != NULL);
 
    /* interrupt solution process of sub-SCIP */
-   if( SCIPgetNLPs(scip) > heurdata->lplimfac * heurdata->nodelimit )
+   if( SCIPgetNLPs(scip) > heurdata->lplimfac * heurdata->nodelimit
+      || SCIPgetNLPIterations(scip) > heurdata->lpiterlimit )
    {
-      SCIPdebugMsg(scip, "interrupt after  %" SCIP_LONGINT_FORMAT " LPs\n",SCIPgetNLPs(scip));
+      SCIPdebugMsg(scip, "interrupt after %" SCIP_LONGINT_FORMAT " LPs (%" SCIP_LONGINT_FORMAT " LP iters)\n",
+         SCIPgetNLPs(scip), SCIPgetNLPIterations(scip));
       SCIP_CALL( SCIPinterruptSolve(scip) );
    }
 
