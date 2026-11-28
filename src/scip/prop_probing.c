@@ -766,7 +766,8 @@ SCIP_RETCODE applyProbingVar(
    SCIP_Real*            proplbs,            /**< array to store lower bounds after full propagation */
    SCIP_Real*            propubs,            /**< array to store upper bounds after full propagation */
    PROBINGSPARSE*        sparse,             /**< sparse bookkeeping, or NULL to store the bounds of all variables */
-   SCIP_Bool*            cutoff              /**< pointer to store whether the probing direction is infeasible */
+   SCIP_Bool*            cutoff,             /**< pointer to store whether the probing direction is infeasible */
+   SCIP_Longint*         ndomreds            /**< pointer to store number of propagated domain reductions, or NULL */
    );
 
 /** the main probing loop */
@@ -797,6 +798,7 @@ SCIP_RETCODE applyProbing(
    SCIP_Real* onepropubs;
    PROBINGSPARSE sparsedata;
    PROBINGSPARSE* sparse;
+   SCIP_Longint totalpropchgbds;
    int localnfixedvars;
    int localnaggrvars;
    int localnchgbds;
@@ -817,6 +819,7 @@ SCIP_RETCODE applyProbing(
    maxuseless = (propdata->maxuseless > 0 ? propdata->maxuseless : INT_MAX);
    maxtotaluseless = (propdata->maxtotaluseless > 0 ? propdata->maxtotaluseless : INT_MAX);
    maxsumuseless = (propdata->maxsumuseless > 0 ? propdata->maxsumuseless : INT_MAX);
+   totalpropchgbds = 0;
    aborted = FALSE;
    looped = FALSE;
    oldstartidx = *startidx;
@@ -852,40 +855,53 @@ SCIP_RETCODE applyProbing(
          SCIP_Bool probingone;
 
          /* check whether probing should be aborted */
-         if( propdata->nuseless >= maxuseless || propdata->ntotaluseless >= maxtotaluseless || propdata->nsumuseless >= maxsumuseless || SCIPisStopped(scip) )
          {
-            SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
-               "   (%.1fs) probing: %d/%d (%.1f%%) - %d fixings, %d aggregations, %d implications, %d bound changes\n",
-               SCIPgetSolvingTime(scip), i+1, nbinvars, 100.0*(SCIP_Real)(i+1)/(SCIP_Real)nbinvars,
-               propdata->nfixings, propdata->naggregations, propdata->nimplications, propdata->nbdchgs);
+            int nfoundthiscall = *nfixedvars - oldnfixedvars + *naggrvars - oldnaggrvars;
+            SCIP_Longint propworkcap = (nfoundthiscall < 25) ? 1000000LL : 4000000LL;
 
-            aborted = TRUE;
+            if( propdata->nuseless >= maxuseless || propdata->ntotaluseless >= maxtotaluseless
+               || propdata->nsumuseless >= maxsumuseless || SCIPisStopped(scip)
+               || totalpropchgbds >= propworkcap )
+            {
+               SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
+                  "   (%.1fs) probing: %d/%d (%.1f%%) - %d fixings, %d aggregations, %d implications, %d bound changes\n",
+                  SCIPgetSolvingTime(scip), i+1, nbinvars, 100.0*(SCIP_Real)(i+1)/(SCIP_Real)nbinvars,
+                  propdata->nfixings, propdata->naggregations, propdata->nimplications, propdata->nbdchgs);
 
-            if( propdata->nuseless >= maxuseless )
-            {
-               SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
-                  "   (%.1fs) probing aborted: %d/%d successive useless probings\n", SCIPgetSolvingTime(scip),
-                  propdata->nuseless, maxuseless);
+               aborted = TRUE;
+
+               if( propdata->nuseless >= maxuseless )
+               {
+                  SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
+                     "   (%.1fs) probing aborted: %d/%d successive useless probings\n", SCIPgetSolvingTime(scip),
+                     propdata->nuseless, maxuseless);
+               }
+               else if( propdata->ntotaluseless >= maxtotaluseless )
+               {
+                  SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
+                     "   (%.1fs) probing aborted: %d/%d successive totally useless probings\n", SCIPgetSolvingTime(scip),
+                     propdata->ntotaluseless, maxtotaluseless);
+               }
+               else if( propdata->nsumuseless >= maxsumuseless )
+               {
+                  SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
+                     "   (%.1fs) probing aborted: %d/%d useless probings in total\n", SCIPgetSolvingTime(scip),
+                     propdata->nsumuseless, maxsumuseless);
+               }
+               else if( totalpropchgbds >= propworkcap )
+               {
+                  SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
+                     "   (%.1fs) probing aborted: %" SCIP_LONGINT_FORMAT " propagated bound changes reached work cap\n",
+                     SCIPgetSolvingTime(scip), totalpropchgbds);
+               }
+               else
+               {
+                  assert(SCIPisStopped(scip));
+                  SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
+                     "   (%.1fs) probing aborted: solving stopped\n", SCIPgetSolvingTime(scip));
+               }
+               break;
             }
-            else if( propdata->ntotaluseless >= maxtotaluseless )
-            {
-               SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
-                  "   (%.1fs) probing aborted: %d/%d successive totally useless probings\n", SCIPgetSolvingTime(scip),
-                  propdata->ntotaluseless, maxtotaluseless);
-            }
-            else if( propdata->nsumuseless >= maxsumuseless )
-            {
-               SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
-                  "   (%.1fs) probing aborted: %d/%d useless probings in total\n", SCIPgetSolvingTime(scip),
-                  propdata->nsumuseless, maxsumuseless);
-            }
-            else
-            {
-               assert(SCIPisStopped(scip));
-               SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
-                  "   (%.1fs) probing aborted: solving stopped\n", SCIPgetSolvingTime(scip));
-            }
-            break;
          }
 
          /* check if we already fixed enough variables for this round, or probed on all variables */
@@ -935,9 +951,12 @@ SCIP_RETCODE applyProbing(
 
          if( probingone )
          {
+            SCIP_Longint probedomreds;
+
             /* apply probing for fixing the variable to one */
             SCIP_CALL( applyProbingVar(scip, vars, nvars, i, SCIP_BOUNDTYPE_LOWER, 1.0, propdata->proprounds,
-                  oneimpllbs, oneimplubs, oneproplbs, onepropubs, sparse, &localcutoff) );
+                  oneimpllbs, oneimplubs, oneproplbs, onepropubs, sparse, &localcutoff, &probedomreds) );
+            totalpropchgbds += probedomreds;
 
             if( localcutoff )
             {
@@ -994,9 +1013,12 @@ SCIP_RETCODE applyProbing(
 
          if( probingzero )
          {
+            SCIP_Longint probedomreds;
+
             /* apply probing for fixing the variable to zero */
             SCIP_CALL( applyProbingVar(scip, vars, nvars, i, SCIP_BOUNDTYPE_UPPER, 0.0, propdata->proprounds,
-                  zeroimpllbs, zeroimplubs, zeroproplbs, zeropropubs, sparse, &localcutoff) );
+                  zeroimpllbs, zeroimplubs, zeroproplbs, zeropropubs, sparse, &localcutoff, &probedomreds) );
+            totalpropchgbds += probedomreds;
 
             if( localcutoff )
             {
@@ -1699,7 +1721,8 @@ SCIP_RETCODE applyProbingVar(
    SCIP_Real*            proplbs,            /**< array to store lower bounds after full propagation */
    SCIP_Real*            propubs,            /**< array to store upper bounds after full propagation */
    PROBINGSPARSE*        sparse,             /**< sparse bookkeeping, or NULL to store the bounds of all variables */
-   SCIP_Bool*            cutoff              /**< pointer to store whether the probing direction is infeasible */
+   SCIP_Bool*            cutoff,             /**< pointer to store whether the probing direction is infeasible */
+   SCIP_Longint*         ndomreds            /**< pointer to store number of propagated domain reductions, or NULL */
    )
 {
    int direction;
@@ -1714,6 +1737,9 @@ SCIP_RETCODE applyProbingVar(
    assert(SCIPisGE(scip, bound, SCIPvarGetLbLocal(vars[probingpos])));
    assert(SCIPisLE(scip, bound, SCIPvarGetUbLocal(vars[probingpos])));
    assert(sparse == NULL || SCIPvarIsBinary(vars[probingpos]));
+
+   if( ndomreds != NULL )
+      *ndomreds = 0;
 
    SCIPdebugMsg(scip, "applying probing on variable <%s> %s %g (nlocks=%d/%d, impls=%d/%d, clqs=%d/%d)\n",
       SCIPvarGetName(vars[probingpos]), boundtype == SCIP_BOUNDTYPE_UPPER ? "<=" : ">=", bound,
@@ -1796,6 +1822,14 @@ SCIP_RETCODE applyProbingVar(
          SCIPvarGetName(vars[probingpos]), bound);
    }
 
+   if( ndomreds != NULL )
+   {
+      SCIP_NODE* curnode = SCIPgetCurrentNode(scip);
+
+      assert(curnode != NULL);
+      *ndomreds = (SCIP_Longint) SCIPdomchgGetNBoundchgs(SCIPnodeGetDomchg(curnode));
+   }
+
    /* evaluate propagation */
    if( !(*cutoff) )
    {
@@ -1847,7 +1881,7 @@ SCIP_RETCODE SCIPapplyProbingVar(
    )
 {
    SCIP_CALL( applyProbingVar(scip, vars, nvars, probingpos, boundtype, bound, maxproprounds, impllbs, implubs, proplbs,
-         propubs, NULL, cutoff) );
+         propubs, NULL, cutoff, NULL) );
 
    return SCIP_OKAY;
 }
