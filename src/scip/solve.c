@@ -3692,6 +3692,29 @@ SCIP_RETCODE cutpoolSeparate(
    return SCIP_OKAY;
 }
 
+/** check if a restart can be performed */
+#ifndef NDEBUG
+static
+SCIP_Bool restartAllowed(
+   SCIP_SET*             set,                /**< global SCIP settings */
+   SCIP_STAT*            stat                /**< dynamic problem statistics */
+   )
+{
+   assert(set != NULL);
+   assert(stat != NULL);
+
+   /**@todo implement restarts during exact solving mode by transferring rational data correctly */
+   /**@todo enable certification for restarts */
+   return set->nactivepricers == 0 && !set->reopt_enable
+      && ( set->presol_maxrestarts == -1 || stat->nruns <= set->presol_maxrestarts )
+      && !(set->exact_enable);
+}
+#else
+#define restartAllowed(set,stat)             ((set)->nactivepricers == 0 && !set->reopt_enable \
+                                                && ((set)->presol_maxrestarts == -1 || (stat)->nruns <= (set)->presol_maxrestarts) \
+                                                && (!set->exact_enable))
+#endif
+
 /** solve the current LP of a node with a price-and-cut loop */
 static
 SCIP_RETCODE priceAndCutLoop(
@@ -3963,7 +3986,11 @@ SCIP_RETCODE priceAndCutLoop(
          && nsepastallrounds < maxsepastallrounds
          && ( SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_OPTIMAL || SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_UNBOUNDEDRAY )
          && SCIPsetIsLT(set, SCIPnodeGetLowerbound(focusnode), primal->cutoffbound)
-         && ( !root || !SCIPsolveIsStopped(set, stat, FALSE) );
+         && ( !root || !SCIPsolveIsStopped(set, stat, FALSE) )
+         && !( root && restartAllowed(set, stat)
+            && (stat->userrestart
+               || (stat->nrootintfixingsrun > MAX(set->presol_immrestartfac, 0.10) * (transprob->nvars - transprob->ncontvars)
+                  && (stat->nruns == 1 || transprob->nvars <= (1.0 - set->presol_restartminred) * stat->prevrunnvars))) );
 
       /* separation (needs not to be done completely, because we just want to increase the lower bound) */
       if( mustsepa )
@@ -5501,29 +5528,6 @@ SCIP_RETCODE propAndSolve(
 
    return SCIP_OKAY;
 }
-
-/** check if a restart can be performed */
-#ifndef NDEBUG
-static
-SCIP_Bool restartAllowed(
-   SCIP_SET*             set,                /**< global SCIP settings */
-   SCIP_STAT*            stat                /**< dynamic problem statistics */
-   )
-{
-   assert(set != NULL);
-   assert(stat != NULL);
-
-   /**@todo implement restarts during exact solving mode by transferring rational data correctly */
-   /**@todo enable certification for restarts */
-   return set->nactivepricers == 0 && !set->reopt_enable
-      && ( set->presol_maxrestarts == -1 || stat->nruns <= set->presol_maxrestarts )
-      && !(set->exact_enable);
-}
-#else
-#define restartAllowed(set,stat)             ((set)->nactivepricers == 0 && !set->reopt_enable \
-                                                && ((set)->presol_maxrestarts == -1 || (stat)->nruns <= (set)->presol_maxrestarts)) \
-                                                && (!set->exact_enable)
-#endif
 
 /** solves the focus node */
 static
