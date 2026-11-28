@@ -3907,6 +3907,14 @@ SCIP_RETCODE conflictAnalyze(
       SCIP_Bool forceresolve;
       int bdchgdepth;
 
+      /* avoid excessive resolution work on huge conflict graphs during probing dives */
+      if( SCIPtreeProbing(tree)
+         && (nresolutions >= 250
+            || (SCIP_Longint)conflict->conflictset->nbdchginfos
+               + (SCIP_Longint)SCIPpqueueNElems(conflict->bdchgqueue)
+               + (SCIP_Longint)SCIPpqueueNElems(conflict->forcedbdchgqueue) > 500LL) )
+         break;
+
       assert(!SCIPbdchginfoIsRedundant(bdchginfo));
 
       /* check if the next bound change must be resolved in every case */
@@ -4065,8 +4073,10 @@ SCIP_RETCODE conflictAnalyze(
       }
    }
 
-   /* produce reconvergence constraints defined by succeeding UIP's of the last depth level */
-   if( set->conf_reconvlevels != 0 && validdepth <= maxvaliddepth )
+   /* produce reconvergence constraints defined by succeeding UIP's of the last depth level
+    * (skipped during probing dives to bound resolution work)
+    */
+   if( bdchginfo == NULL && !SCIPtreeProbing(tree) && set->conf_reconvlevels != 0 && validdepth <= maxvaliddepth )
    {
       int reconvlevels;
       int i;
