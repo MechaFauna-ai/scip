@@ -2010,17 +2010,38 @@ SCIP_RETCODE determineLimits(
 
    nodesquot = heurdata->nodesquot;
 
-   /* if the heuristic is used to measure all rewards, it will always be penalized here */
-   if( heurdata->rewardfile == NULL )
-      nodesquot *= (SCIPheurGetNBestSolsFound(heur) + 1.0)/(SCIPheurGetNCalls(heur) + 1.0);
+   /* if the heuristic is used to measure all rewards, it will always be penalized here;
+    * when the dual bound is stalled at the root bound with a modest primal gap, keep a healthy
+    * reward floor and lower per-call setup penalty so ALNS is not starved on primal-limited models
+    */
+   {
+      SCIP_Real dualbound = SCIPgetDualbound(scip);
+      SCIP_Real dualboundroot = SCIPgetDualboundRoot(scip);
+      SCIP_Bool dualstalled = (SCIPgetNNodes(scip) >= 50
+         && SCIPgetNSols(scip) > 0
+         && !SCIPisInfinity(scip, REALABS(dualbound))
+         && !SCIPisInfinity(scip, REALABS(dualboundroot))
+         && REALABS(SCIPrelDiff(dualbound, dualboundroot)) <= 1e-3
+         && SCIPgetGap(scip) <= 0.25);
+      SCIP_Longint setupcost = dualstalled ? 25LL : 100LL;
 
-   nodesquot = MAX(nodesquot, heurdata->nodesquotmin);
+      if( heurdata->rewardfile == NULL )
+      {
+         SCIP_Real reward = (SCIPheurGetNBestSolsFound(heur) + 1.0) / (SCIPheurGetNCalls(heur) + 1.0);
 
-   /* calculate the search node limit of the heuristic  */
-   solvelimits->stallnodes = (SCIP_Longint)(nodesquot * SCIPgetNNodes(scip));
-   solvelimits->stallnodes += heurdata->nodesoffset;
-   solvelimits->stallnodes -= heurdata->usednodes;
-   solvelimits->stallnodes -= 100 * SCIPheurGetNCalls(heur);
+         if( dualstalled )
+            reward = MAX(reward, 0.35);
+         nodesquot *= reward;
+      }
+
+      nodesquot = MAX(nodesquot, heurdata->nodesquotmin);
+
+      /* calculate the search node limit of the heuristic  */
+      solvelimits->stallnodes = (SCIP_Longint)(nodesquot * SCIPgetNNodes(scip));
+      solvelimits->stallnodes += heurdata->nodesoffset;
+      solvelimits->stallnodes -= heurdata->usednodes;
+      solvelimits->stallnodes -= setupcost * SCIPheurGetNCalls(heur);
+   }
    solvelimits->stallnodes = MIN(heurdata->maxnodes, solvelimits->stallnodes);
 
    /* use a smaller budget if not all neighborhoods have been initialized yet */
