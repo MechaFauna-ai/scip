@@ -6401,8 +6401,11 @@ SCIP_RETCODE rangedRowPropagation(
 
                   SCIPdebugMsg(scip, "adding artificial constraint %s\n", name);
 
+                  /* create artificial constraint with initial=FALSE, dynamic=TRUE so it propagates and separates
+                   * when violated without bloating the initial LP matrix
+                   */
                   SCIP_CALL( SCIPcreateConsLinear(scip, &newcons, name, ninfcheckvars, infcheckvars, infcheckvals,
-                        maxvalue, maxvalue, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, FALSE, TRUE, FALSE) );
+                        maxvalue, maxvalue, FALSE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE) );
                   SCIP_CALL( SCIPaddConsLocal(scip, newcons, NULL) );
 
                   SCIPdebugPrintCons(scip, newcons, NULL);
@@ -6674,8 +6677,11 @@ SCIP_RETCODE rangedRowPropagation(
 
                   SCIPdebugMsg(scip, "adding artificial constraint %s\n", name);
 
+                  /* create artificial constraint with initial=FALSE, dynamic=TRUE so it propagates and separates
+                   * when violated without bloating the initial LP matrix
+                   */
                   SCIP_CALL( SCIPcreateConsLinear(scip, &newcons, name, ninfcheckvars, infcheckvars, infcheckvals, newlhs, newrhs,
-                     TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, FALSE, TRUE, FALSE) );
+                     FALSE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE) );
                   SCIP_CALL( SCIPaddConsLocal(scip, newcons, NULL) );
 
                   SCIPdebugPrintCons(scip, newcons, NULL);
@@ -6775,8 +6781,11 @@ SCIP_RETCODE rangedRowPropagation(
 
          SCIPdebugMsg(scip, "adding artificial constraint %s\n", name);
 
+         /* create artificial constraint with initial=FALSE, dynamic=TRUE so it propagates and separates
+          * when violated without bloating the initial LP matrix
+          */
          SCIP_CALL( SCIPcreateConsLinear(scip, &newcons, name, ninfcheckvars, infcheckvars, infcheckvals, newlhs, newrhs,
-               TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, FALSE, TRUE, FALSE) );
+               FALSE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE) );
          SCIP_CALL( SCIPaddConsLocal(scip, newcons, NULL) );
 
          SCIPdebugPrintCons(scip, newcons, NULL);
