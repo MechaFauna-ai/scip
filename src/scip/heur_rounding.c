@@ -337,6 +337,37 @@ SCIP_RETCODE selectDecreaseRounding(
    return selectRounding(scip, sol, minobj, row, -1, roundvar, oldsolval, newsolval);
 }
 
+/** candidate rounding move for fast essential rounding selection */
+typedef struct
+{
+   SCIP_Real             deltaobj;           /**< objective change of rounding move */
+   SCIP_Real             roundval;           /**< rounded target value (floor or ceil) */
+   int                   candidx;            /**< index in lpcands array */
+   int                   nlocks;             /**< number of locks in opposite direction */
+   int                   order;              /**< tie-break order matching linear scan (2*v for down, 2*v+1 for up) */
+   SCIP_Bool             isup;               /**< TRUE for rounding up (ceil), FALSE for rounding down (floor) */
+} ESSENTIALROUNDMOVE;
+
+/** comparator sorting essential rounding moves by nlocks DESC, deltaobj ASC, original scan order ASC */
+static
+SCIP_DECL_SORTPTRCOMP(compEssentialRoundMove)
+{
+   const ESSENTIALROUNDMOVE* m1 = (const ESSENTIALROUNDMOVE*)elem1;
+   const ESSENTIALROUNDMOVE* m2 = (const ESSENTIALROUNDMOVE*)elem2;
+
+   if( m1->nlocks != m2->nlocks )
+      return (m1->nlocks > m2->nlocks) ? -1 : 1;
+   if( m1->deltaobj < m2->deltaobj )
+      return -1;
+   if( m1->deltaobj > m2->deltaobj )
+      return 1;
+   if( m1->order < m2->order )
+      return -1;
+   if( m1->order > m2->order )
+      return 1;
+   return 0;
+}
+
 /** returns a fractional variable, that has most impact on rows in opposite direction, i.e. that is most crucial to
  *  fix in the other direction;
  *  if variables have equal impact, chooses the one with best objective value improvement in corresponding direction;
@@ -349,6 +380,10 @@ SCIP_RETCODE selectEssentialRounding(
    SCIP_Real             minobj,             /**< minimal objective value possible after rounding remaining fractional vars */
    SCIP_VAR**            lpcands,            /**< fractional variables in LP */
    int                   nlpcands,           /**< number of fractional variables in LP */
+   ESSENTIALROUNDMOVE**  movesptr,           /**< pointer to lazily allocated move buffer */
+   ESSENTIALROUNDMOVE*** moveptrsptr,        /**< pointer to lazily allocated sorted move pointer array */
+   int*                  nmovesptr,          /**< pointer to number of entries in sorted move array */
+   int*                  firstactiveptr,     /**< pointer to first potentially unrounded move index */
    SCIP_VAR**            roundvar,           /**< pointer to store the rounding variable, returns NULL if impossible */
    SCIP_Real*            oldsolval,          /**< old (fractional) solution value of rounding variable */
    SCIP_Real*            newsolval           /**< new (rounded) solution value of rounding variable */
@@ -356,61 +391,155 @@ SCIP_RETCODE selectEssentialRounding(
 {
    SCIP_VAR* var;
    SCIP_Real solval;
-   SCIP_Real roundval;
-   SCIP_Real obj;
-   SCIP_Real deltaobj;
-   SCIP_Real bestdeltaobj;
-   int maxnlocks;
-   int nlocks;
-   int v;
+   SCIP_Real cutoff;
+   int k;
 
+   assert(movesptr != NULL);
+   assert(moveptrsptr != NULL);
+   assert(nmovesptr != NULL);
+   assert(firstactiveptr != NULL);
    assert(roundvar != NULL);
    assert(oldsolval != NULL);
    assert(newsolval != NULL);
 
-   /* select rounding variable */
-   maxnlocks = -1;
-   bestdeltaobj = SCIPinfinity(scip);
    *roundvar = NULL;
-   for( v = 0; v < nlpcands; ++v )
+   cutoff = SCIPgetCutoffbound(scip);
+
+   /* lazily build sorted move list once per heuristic call to avoid O(nlpcands^2) scans */
+   if( *movesptr == NULL && nlpcands > 0 && nlpcands <= INT_MAX / 2 )
    {
-      var = lpcands[v];
-      assert(SCIPvarGetType(var) != SCIP_VARTYPE_CONTINUOUS);
+      ESSENTIALROUNDMOVE* moves;
+      ESSENTIALROUNDMOVE** moveptrs;
+      int nmoves;
+      int v;
 
-      solval = SCIPgetSolVal(scip, sol, var);
-      if( !SCIPisFeasIntegral(scip, solval) )
+      SCIP_CALL( SCIPallocBufferArray(scip, &moves, 2 * nlpcands) );
+      SCIP_CALL( SCIPallocBufferArray(scip, &moveptrs, 2 * nlpcands) );
+      nmoves = 0;
+
+      for( v = 0; v < nlpcands; ++v )
       {
-         obj = SCIPvarGetObj(var);
+         var = lpcands[v];
+         assert(SCIPvarGetType(var) != SCIP_VARTYPE_CONTINUOUS);
 
-         /* rounding down */
-         nlocks = SCIPvarGetNLocksUpType(var, SCIP_LOCKTYPE_MODEL);
-         if( nlocks >= maxnlocks )
+         solval = SCIPgetSolVal(scip, sol, var);
+         if( !SCIPisFeasIntegral(scip, solval) )
          {
+            SCIP_Real obj = SCIPvarGetObj(var);
+            SCIP_Real roundval;
+
+            /* rounding down */
             roundval = SCIPfeasFloor(scip, solval);
-            deltaobj = obj * (roundval - solval);
-            if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj - obj < SCIPgetCutoffbound(scip) )
-            {
-               maxnlocks = nlocks;
-               bestdeltaobj = deltaobj;
-               *roundvar = var;
-               *oldsolval = solval;
-               *newsolval = roundval;
-            }
+            moves[nmoves].deltaobj = obj * (roundval - solval);
+            moves[nmoves].roundval = roundval;
+            moves[nmoves].candidx = v;
+            moves[nmoves].nlocks = SCIPvarGetNLocksUpType(var, SCIP_LOCKTYPE_MODEL);
+            moves[nmoves].order = 2 * v;
+            moves[nmoves].isup = FALSE;
+            moveptrs[nmoves] = &moves[nmoves];
+            nmoves++;
+
+            /* rounding up */
+            roundval = SCIPfeasCeil(scip, solval);
+            moves[nmoves].deltaobj = obj * (roundval - solval);
+            moves[nmoves].roundval = roundval;
+            moves[nmoves].candidx = v;
+            moves[nmoves].nlocks = SCIPvarGetNLocksDownType(var, SCIP_LOCKTYPE_MODEL);
+            moves[nmoves].order = 2 * v + 1;
+            moves[nmoves].isup = TRUE;
+            moveptrs[nmoves] = &moves[nmoves];
+            nmoves++;
+         }
+      }
+
+      if( nmoves > 1 )
+         SCIPsortPtr((void**)moveptrs, compEssentialRoundMove, nmoves);
+
+      *movesptr = moves;
+      *moveptrsptr = moveptrs;
+      *nmovesptr = nmoves;
+      *firstactiveptr = 0;
+   }
+
+   if( *movesptr != NULL )
+   {
+      ESSENTIALROUNDMOVE** moveptrs = *moveptrsptr;
+      int nmoves = *nmovesptr;
+
+      for( k = *firstactiveptr; k < nmoves; ++k )
+      {
+         const ESSENTIALROUNDMOVE* move = moveptrs[k];
+         SCIP_Real obj;
+
+         var = lpcands[move->candidx];
+         solval = SCIPgetSolVal(scip, sol, var);
+         if( SCIPisFeasIntegral(scip, solval) )
+         {
+            if( k == *firstactiveptr )
+               (*firstactiveptr)++;
+            continue;
          }
 
-         /* rounding up */
-         nlocks = SCIPvarGetNLocksDownType(var, SCIP_LOCKTYPE_MODEL);
-         if( nlocks >= maxnlocks )
+         obj = SCIPvarGetObj(var);
+         if( (move->isup ? (minobj + obj) : (minobj - obj)) < cutoff )
          {
-            roundval = SCIPfeasCeil(scip, solval);
-            deltaobj = obj * (roundval - solval);
-            if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj + obj < SCIPgetCutoffbound(scip) )
+            *roundvar = var;
+            *oldsolval = solval;
+            *newsolval = move->roundval;
+            return SCIP_OKAY;
+         }
+      }
+      return SCIP_OKAY;
+   }
+
+   /* fallback linear scan (only if nlpcands > INT_MAX / 2) */
+   {
+      SCIP_Real roundval;
+      SCIP_Real obj;
+      SCIP_Real deltaobj;
+      SCIP_Real bestdeltaobj = SCIPinfinity(scip);
+      int maxnlocks = -1;
+      int nlocks;
+      int v;
+
+      for( v = 0; v < nlpcands; ++v )
+      {
+         var = lpcands[v];
+         assert(SCIPvarGetType(var) != SCIP_VARTYPE_CONTINUOUS);
+
+         solval = SCIPgetSolVal(scip, sol, var);
+         if( !SCIPisFeasIntegral(scip, solval) )
+         {
+            obj = SCIPvarGetObj(var);
+
+            nlocks = SCIPvarGetNLocksUpType(var, SCIP_LOCKTYPE_MODEL);
+            if( nlocks >= maxnlocks )
             {
-               maxnlocks = nlocks;
-               bestdeltaobj = deltaobj;
-               *roundvar = var;
-               *oldsolval = solval;
-               *newsolval = roundval;
+               roundval = SCIPfeasFloor(scip, solval);
+               deltaobj = obj * (roundval - solval);
+               if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj - obj < cutoff )
+               {
+                  maxnlocks = nlocks;
+                  bestdeltaobj = deltaobj;
+                  *roundvar = var;
+                  *oldsolval = solval;
+                  *newsolval = roundval;
+               }
+            }
+
+            nlocks = SCIPvarGetNLocksDownType(var, SCIP_LOCKTYPE_MODEL);
+            if( nlocks >= maxnlocks )
+            {
+               roundval = SCIPfeasCeil(scip, solval);
+               deltaobj = obj * (roundval - solval);
+               if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj + obj < cutoff )
+               {
+                  maxnlocks = nlocks;
+                  bestdeltaobj = deltaobj;
+                  *roundvar = var;
+                  *oldsolval = solval;
+                  *newsolval = roundval;
+               }
             }
          }
       }
@@ -646,80 +775,94 @@ SCIP_DECL_HEUREXEC(heurExecRounding) /*lint --e{715}*/
    }
 
    /* try to round remaining variables in order to become/stay feasible */
-   while( nfrac > 0 )
    {
-      SCIP_VAR* roundvar;
-      SCIP_Real oldsolval;
-      SCIP_Real newsolval;
+      ESSENTIALROUNDMOVE* essmoves = NULL;
+      ESSENTIALROUNDMOVE** essmoveptrs = NULL;
+      int nessmoves = 0;
+      int firstessmove = 0;
 
-      SCIPdebugMsg(scip, "rounding heuristic: nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g)\n",
-         nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj));
-
-      /* minobj < SCIPgetCutoffbound(scip) should be true, otherwise the rounding variable selection
-       * should have returned NULL. Due to possible cancellation we use SCIPisLE. */
-      assert( SCIPisLE(scip, minobj, SCIPgetCutoffbound(scip)) );
-
-      /* choose next variable to process:
-       *  - if a violated row exists, round a variable decreasing the violation, that has least impact on other rows
-       *  - otherwise, round a variable, that has strongest devastating impact on rows in opposite direction
-       */
-      if( nviolrows > 0 )
+      while( nfrac > 0 )
       {
-         SCIP_ROW* row;
-         int rowpos;
+         SCIP_VAR* roundvar;
+         SCIP_Real oldsolval;
+         SCIP_Real newsolval;
 
-         row = violrows[nviolrows-1];
-         rowpos = SCIProwGetLPPos(row);
-         assert(0 <= rowpos && rowpos < nlprows);
-         assert(violrowpos[rowpos] == nviolrows-1);
+         SCIPdebugMsg(scip, "rounding heuristic: nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g)\n",
+            nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj));
 
-         SCIPdebugMsg(scip, "rounding heuristic: try to fix violated row <%s>: %g <= %g <= %g\n",
-            SCIProwGetName(row), SCIProwGetLhs(row), activities[rowpos], SCIProwGetRhs(row));
-         if( SCIPisFeasLT(scip, activities[rowpos], SCIProwGetLhs(row)) )
+         /* minobj < SCIPgetCutoffbound(scip) should be true, otherwise the rounding variable selection
+          * should have returned NULL. Due to possible cancellation we use SCIPisLE. */
+         assert( SCIPisLE(scip, minobj, SCIPgetCutoffbound(scip)) );
+
+         /* choose next variable to process:
+          *  - if a violated row exists, round a variable decreasing the violation, that has least impact on other rows
+          *  - otherwise, round a variable, that has strongest devastating impact on rows in opposite direction
+          */
+         if( nviolrows > 0 )
          {
-            /* lhs is violated: select a variable rounding, that increases the activity */
-            SCIP_CALL( selectIncreaseRounding(scip, sol, minobj, row, &roundvar, &oldsolval, &newsolval) );
+            SCIP_ROW* row;
+            int rowpos;
+
+            row = violrows[nviolrows-1];
+            rowpos = SCIProwGetLPPos(row);
+            assert(0 <= rowpos && rowpos < nlprows);
+            assert(violrowpos[rowpos] == nviolrows-1);
+
+            SCIPdebugMsg(scip, "rounding heuristic: try to fix violated row <%s>: %g <= %g <= %g\n",
+               SCIProwGetName(row), SCIProwGetLhs(row), activities[rowpos], SCIProwGetRhs(row));
+            if( SCIPisFeasLT(scip, activities[rowpos], SCIProwGetLhs(row)) )
+            {
+               /* lhs is violated: select a variable rounding, that increases the activity */
+               SCIP_CALL( selectIncreaseRounding(scip, sol, minobj, row, &roundvar, &oldsolval, &newsolval) );
+            }
+            else
+            {
+               assert(SCIPisFeasGT(scip, activities[rowpos], SCIProwGetRhs(row)));
+               /* rhs is violated: select a variable rounding, that decreases the activity */
+               SCIP_CALL( selectDecreaseRounding(scip, sol, minobj, row, &roundvar, &oldsolval, &newsolval) );
+            }
          }
          else
          {
-            assert(SCIPisFeasGT(scip, activities[rowpos], SCIProwGetRhs(row)));
-            /* rhs is violated: select a variable rounding, that decreases the activity */
-            SCIP_CALL( selectDecreaseRounding(scip, sol, minobj, row, &roundvar, &oldsolval, &newsolval) );
+            SCIPdebugMsg(scip, "rounding heuristic: search rounding variable and try to stay feasible\n");
+            SCIP_CALL( selectEssentialRounding(scip, sol, minobj, lpcands, nlpcands,
+                  &essmoves, &essmoveptrs, &nessmoves, &firstessmove, &roundvar, &oldsolval, &newsolval) );
          }
+
+         /* check, whether rounding was possible */
+         if( roundvar == NULL )
+         {
+            SCIPdebugMsg(scip, "rounding heuristic:  -> didn't find a rounding variable\n");
+            break;
+         }
+
+         SCIPdebugMsg(scip, "rounding heuristic:  -> round var <%s>, oldval=%g, newval=%g, obj=%g\n",
+            SCIPvarGetName(roundvar), oldsolval, newsolval, SCIPvarGetObj(roundvar));
+
+         /* update row activities of globally valid rows */
+         SCIP_CALL( updateActivities(scip, activities, violrows, violrowpos, &nviolrows, nlprows,
+               roundvar, oldsolval, newsolval) );
+
+         /* store new solution value and decrease fractionality counter */
+         SCIP_CALL( SCIPsetSolVal(scip, sol, roundvar, newsolval) );
+         nfrac--;
+
+         /* update minimal objective value possible after rounding remaining variables */
+         obj = SCIPvarGetObj(roundvar);
+         if( obj > 0.0 && newsolval > oldsolval )
+            minobj += obj;
+         else if( obj < 0.0 && newsolval < oldsolval )
+            minobj -= obj;
+
+         SCIPdebugMsg(scip, "rounding heuristic:  -> nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g)\n",
+            nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj));
       }
-      else
+
+      if( essmoves != NULL )
       {
-         SCIPdebugMsg(scip, "rounding heuristic: search rounding variable and try to stay feasible\n");
-         SCIP_CALL( selectEssentialRounding(scip, sol, minobj, lpcands, nlpcands, &roundvar, &oldsolval, &newsolval) );
+         SCIPfreeBufferArray(scip, &essmoveptrs);
+         SCIPfreeBufferArray(scip, &essmoves);
       }
-
-      /* check, whether rounding was possible */
-      if( roundvar == NULL )
-      {
-         SCIPdebugMsg(scip, "rounding heuristic:  -> didn't find a rounding variable\n");
-         break;
-      }
-
-      SCIPdebugMsg(scip, "rounding heuristic:  -> round var <%s>, oldval=%g, newval=%g, obj=%g\n",
-         SCIPvarGetName(roundvar), oldsolval, newsolval, SCIPvarGetObj(roundvar));
-
-      /* update row activities of globally valid rows */
-      SCIP_CALL( updateActivities(scip, activities, violrows, violrowpos, &nviolrows, nlprows,
-            roundvar, oldsolval, newsolval) );
-
-      /* store new solution value and decrease fractionality counter */
-      SCIP_CALL( SCIPsetSolVal(scip, sol, roundvar, newsolval) );
-      nfrac--;
-
-      /* update minimal objective value possible after rounding remaining variables */
-      obj = SCIPvarGetObj(roundvar);
-      if( obj > 0.0 && newsolval > oldsolval )
-         minobj += obj;
-      else if( obj < 0.0 && newsolval < oldsolval )
-         minobj -= obj;
-
-      SCIPdebugMsg(scip, "rounding heuristic:  -> nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g)\n",
-         nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj));
    }
 
    /* check, if the new solution is feasible */

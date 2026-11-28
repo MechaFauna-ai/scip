@@ -436,6 +436,37 @@ SCIP_RETCODE selectShifting(
    return SCIP_OKAY;
 }
 
+/** candidate rounding move for fast essential rounding selection */
+typedef struct
+{
+   SCIP_Real             deltaobj;           /**< objective change of rounding move */
+   SCIP_Real             shiftval;           /**< rounded target value (floor or ceil) */
+   int                   candidx;            /**< index in lpcands array */
+   int                   nlocks;             /**< number of locks in opposite direction */
+   int                   order;              /**< tie-break order matching linear scan (2*v for down, 2*v+1 for up) */
+   SCIP_Bool             isup;               /**< TRUE for rounding up (ceil), FALSE for rounding down (floor) */
+} ESSENTIALROUNDMOVE;
+
+/** comparator sorting essential rounding moves by nlocks DESC, deltaobj ASC, original scan order ASC */
+static
+SCIP_DECL_SORTPTRCOMP(compEssentialRoundMove)
+{
+   const ESSENTIALROUNDMOVE* m1 = (const ESSENTIALROUNDMOVE*)elem1;
+   const ESSENTIALROUNDMOVE* m2 = (const ESSENTIALROUNDMOVE*)elem2;
+
+   if( m1->nlocks != m2->nlocks )
+      return (m1->nlocks > m2->nlocks) ? -1 : 1;
+   if( m1->deltaobj < m2->deltaobj )
+      return -1;
+   if( m1->deltaobj > m2->deltaobj )
+      return 1;
+   if( m1->order < m2->order )
+      return -1;
+   if( m1->order > m2->order )
+      return 1;
+   return 0;
+}
+
 /** returns a fractional variable, that has most impact on rows in opposite direction, i.e. that is most crucial to
  *  fix in the other direction;
  *  if variables have equal impact, chooses the one with best objective value improvement in corresponding direction;
@@ -448,6 +479,10 @@ SCIP_RETCODE selectEssentialRounding(
    SCIP_Real             minobj,             /**< minimal objective value possible after shifting remaining fractional vars */
    SCIP_VAR**            lpcands,            /**< fractional variables in LP */
    int                   nlpcands,           /**< number of fractional variables in LP */
+   ESSENTIALROUNDMOVE**  movesptr,           /**< pointer to lazily allocated move buffer */
+   ESSENTIALROUNDMOVE*** moveptrsptr,        /**< pointer to lazily allocated sorted move pointer array */
+   int*                  nmovesptr,          /**< pointer to number of entries in sorted move array */
+   int*                  firstactiveptr,     /**< pointer to first potentially unrounded move index */
    SCIP_VAR**            shiftvar,           /**< pointer to store the shifting variable, returns NULL if impossible */
    SCIP_Real*            oldsolval,          /**< old (fractional) solution value of shifting variable */
    SCIP_Real*            newsolval           /**< new (shifted) solution value of shifting variable */
@@ -455,61 +490,155 @@ SCIP_RETCODE selectEssentialRounding(
 {
    SCIP_VAR* var;
    SCIP_Real solval;
-   SCIP_Real shiftval;
-   SCIP_Real obj;
-   SCIP_Real deltaobj;
-   SCIP_Real bestdeltaobj;
-   int maxnlocks;
-   int nlocks;
-   int v;
+   SCIP_Real cutoff;
+   int k;
 
+   assert(movesptr != NULL);
+   assert(moveptrsptr != NULL);
+   assert(nmovesptr != NULL);
+   assert(firstactiveptr != NULL);
    assert(shiftvar != NULL);
    assert(oldsolval != NULL);
    assert(newsolval != NULL);
 
-   /* select shifting variable */
-   maxnlocks = -1;
-   bestdeltaobj = SCIPinfinity(scip);
    *shiftvar = NULL;
-   for( v = 0; v < nlpcands; ++v )
+   cutoff = SCIPgetCutoffbound(scip);
+
+   /* lazily build sorted move list once per heuristic call to avoid O(nlpcands^2) scans */
+   if( *movesptr == NULL && nlpcands > 0 && nlpcands <= INT_MAX / 2 )
    {
-      var = lpcands[v];
-      assert(SCIPvarGetType(var) != SCIP_VARTYPE_CONTINUOUS);
+      ESSENTIALROUNDMOVE* moves;
+      ESSENTIALROUNDMOVE** moveptrs;
+      int nmoves;
+      int v;
 
-      solval = SCIPgetSolVal(scip, sol, var);
-      if( !SCIPisFeasIntegral(scip, solval) )
+      SCIP_CALL( SCIPallocBufferArray(scip, &moves, 2 * nlpcands) );
+      SCIP_CALL( SCIPallocBufferArray(scip, &moveptrs, 2 * nlpcands) );
+      nmoves = 0;
+
+      for( v = 0; v < nlpcands; ++v )
       {
-         obj = SCIPvarGetObj(var);
+         var = lpcands[v];
+         assert(SCIPvarGetType(var) != SCIP_VARTYPE_CONTINUOUS);
 
-         /* shifting down */
-         nlocks = SCIPvarGetNLocksUpType(var, SCIP_LOCKTYPE_MODEL);
-         if( nlocks >= maxnlocks )
+         solval = SCIPgetSolVal(scip, sol, var);
+         if( !SCIPisFeasIntegral(scip, solval) )
          {
+            SCIP_Real obj = SCIPvarGetObj(var);
+            SCIP_Real shiftval;
+
+            /* shifting down */
             shiftval = SCIPfeasFloor(scip, solval);
-            deltaobj = obj * (shiftval - solval);
-            if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj - obj < SCIPgetCutoffbound(scip) )
-            {
-               maxnlocks = nlocks;
-               bestdeltaobj = deltaobj;
-               *shiftvar = var;
-               *oldsolval = solval;
-               *newsolval = shiftval;
-            }
+            moves[nmoves].deltaobj = obj * (shiftval - solval);
+            moves[nmoves].shiftval = shiftval;
+            moves[nmoves].candidx = v;
+            moves[nmoves].nlocks = SCIPvarGetNLocksUpType(var, SCIP_LOCKTYPE_MODEL);
+            moves[nmoves].order = 2 * v;
+            moves[nmoves].isup = FALSE;
+            moveptrs[nmoves] = &moves[nmoves];
+            nmoves++;
+
+            /* shifting up */
+            shiftval = SCIPfeasCeil(scip, solval);
+            moves[nmoves].deltaobj = obj * (shiftval - solval);
+            moves[nmoves].shiftval = shiftval;
+            moves[nmoves].candidx = v;
+            moves[nmoves].nlocks = SCIPvarGetNLocksDownType(var, SCIP_LOCKTYPE_MODEL);
+            moves[nmoves].order = 2 * v + 1;
+            moves[nmoves].isup = TRUE;
+            moveptrs[nmoves] = &moves[nmoves];
+            nmoves++;
+         }
+      }
+
+      if( nmoves > 1 )
+         SCIPsortPtr((void**)moveptrs, compEssentialRoundMove, nmoves);
+
+      *movesptr = moves;
+      *moveptrsptr = moveptrs;
+      *nmovesptr = nmoves;
+      *firstactiveptr = 0;
+   }
+
+   if( *movesptr != NULL )
+   {
+      ESSENTIALROUNDMOVE** moveptrs = *moveptrsptr;
+      int nmoves = *nmovesptr;
+
+      for( k = *firstactiveptr; k < nmoves; ++k )
+      {
+         const ESSENTIALROUNDMOVE* move = moveptrs[k];
+         SCIP_Real obj;
+
+         var = lpcands[move->candidx];
+         solval = SCIPgetSolVal(scip, sol, var);
+         if( SCIPisFeasIntegral(scip, solval) )
+         {
+            if( k == *firstactiveptr )
+               (*firstactiveptr)++;
+            continue;
          }
 
-         /* shifting up */
-         nlocks = SCIPvarGetNLocksDownType(var, SCIP_LOCKTYPE_MODEL);
-         if( nlocks >= maxnlocks )
+         obj = SCIPvarGetObj(var);
+         if( (move->isup ? (minobj + obj) : (minobj - obj)) < cutoff )
          {
-            shiftval = SCIPfeasCeil(scip, solval);
-            deltaobj = obj * (shiftval - solval);
-            if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj + obj < SCIPgetCutoffbound(scip) )
+            *shiftvar = var;
+            *oldsolval = solval;
+            *newsolval = move->shiftval;
+            return SCIP_OKAY;
+         }
+      }
+      return SCIP_OKAY;
+   }
+
+   /* fallback linear scan (only if nlpcands > INT_MAX / 2) */
+   {
+      SCIP_Real shiftval;
+      SCIP_Real obj;
+      SCIP_Real deltaobj;
+      SCIP_Real bestdeltaobj = SCIPinfinity(scip);
+      int maxnlocks = -1;
+      int nlocks;
+      int v;
+
+      for( v = 0; v < nlpcands; ++v )
+      {
+         var = lpcands[v];
+         assert(SCIPvarGetType(var) != SCIP_VARTYPE_CONTINUOUS);
+
+         solval = SCIPgetSolVal(scip, sol, var);
+         if( !SCIPisFeasIntegral(scip, solval) )
+         {
+            obj = SCIPvarGetObj(var);
+
+            nlocks = SCIPvarGetNLocksUpType(var, SCIP_LOCKTYPE_MODEL);
+            if( nlocks >= maxnlocks )
             {
-               maxnlocks = nlocks;
-               bestdeltaobj = deltaobj;
-               *shiftvar = var;
-               *oldsolval = solval;
-               *newsolval = shiftval;
+               shiftval = SCIPfeasFloor(scip, solval);
+               deltaobj = obj * (shiftval - solval);
+               if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj - obj < cutoff )
+               {
+                  maxnlocks = nlocks;
+                  bestdeltaobj = deltaobj;
+                  *shiftvar = var;
+                  *oldsolval = solval;
+                  *newsolval = shiftval;
+               }
+            }
+
+            nlocks = SCIPvarGetNLocksDownType(var, SCIP_LOCKTYPE_MODEL);
+            if( nlocks >= maxnlocks )
+            {
+               shiftval = SCIPfeasCeil(scip, solval);
+               deltaobj = obj * (shiftval - solval);
+               if( (nlocks > maxnlocks || deltaobj < bestdeltaobj) && minobj + obj < cutoff )
+               {
+                  maxnlocks = nlocks;
+                  bestdeltaobj = deltaobj;
+                  *shiftvar = var;
+                  *oldsolval = solval;
+                  *newsolval = shiftval;
+               }
             }
          }
       }
@@ -912,149 +1041,163 @@ SCIP_DECL_HEUREXEC(heurExecIntshifting) /*lint --e{715}*/
    }
 
    /* try to shift remaining variables in order to become/stay feasible */
-   nnonimprovingshifts = 0;
-   minnviolrows = INT_MAX;
-   increaseweight = 1.0;
-   while( (nfrac > 0 || nviolrows > 0) && nnonimprovingshifts < MAXSHIFTINGS && !SCIPisStopped(scip) )
    {
-      SCIP_VAR* shiftvar;
-      SCIP_Real oldsolval;
-      SCIP_Real newsolval;
-      SCIP_Bool oldsolvalisfrac;
-      int probindex;
+      ESSENTIALROUNDMOVE* essmoves = NULL;
+      ESSENTIALROUNDMOVE** essmoveptrs = NULL;
+      int nessmoves = 0;
+      int firstessmove = 0;
 
-      SCIPdebugMsg(scip, "intshifting heuristic: nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g), cutoff=%g\n",
-         nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj),
-         SCIPretransformObj(scip, SCIPgetCutoffbound(scip)));
-
-      nprevviolrows = nviolrows;
-
-      /* choose next variable to process:
-       *  - if a violated row exists, shift a variable decreasing the violation, that has least impact on other rows
-       *  - otherwise, shift a variable, that has strongest devastating impact on rows in opposite direction
-       */
-      shiftvar = NULL;
-      oldsolval = 0.0;
-      newsolval = 0.0;
-      if( nviolrows > 0 && (nfrac == 0 || nnonimprovingshifts < MAXSHIFTINGS-1) )
+      nnonimprovingshifts = 0;
+      minnviolrows = INT_MAX;
+      increaseweight = 1.0;
+      while( (nfrac > 0 || nviolrows > 0) && nnonimprovingshifts < MAXSHIFTINGS && !SCIPisStopped(scip) )
       {
-         SCIP_ROW* row;
-         int rowidx;
-         int rowpos;
-         int direction;
+         SCIP_VAR* shiftvar;
+         SCIP_Real oldsolval;
+         SCIP_Real newsolval;
+         SCIP_Bool oldsolvalisfrac;
+         int probindex;
 
-         assert(nviolfracrows == 0 || nfrac > 0);
-         /* violated rows containing fractional variables are preferred; if such a row exists, choose the last one from the list
-          * (at position nviolfracrows - 1) because removing this row will cause one swapping operation less than other rows
+         SCIPdebugMsg(scip, "intshifting heuristic: nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g), cutoff=%g\n",
+            nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj),
+            SCIPretransformObj(scip, SCIPgetCutoffbound(scip)));
+
+         nprevviolrows = nviolrows;
+
+         /* choose next variable to process:
+          *  - if a violated row exists, shift a variable decreasing the violation, that has least impact on other rows
+          *  - otherwise, shift a variable, that has strongest devastating impact on rows in opposite direction
           */
-         if( nviolfracrows > 0 )
-            rowidx = nviolfracrows - 1;
-         else
-            rowidx = SCIPrandomGetInt(heurdata->randnumgen, 0, nviolrows-1);
-
-         assert(0 <= rowidx && rowidx < nviolrows);
-         row = violrows[rowidx];
-         rowpos = SCIProwGetLPPos(row);
-         assert(0 <= rowpos && rowpos < nlprows);
-         assert(violrowpos[rowpos] == rowidx);
-         assert(nfracsinrow[rowpos] == 0 || rowidx == nviolfracrows - 1);
-
-         SCIPdebugMsg(scip, "intshifting heuristic: try to fix violated row <%s>: %g <= [%g,%g] <= %g\n",
-            SCIProwGetName(row), SCIProwGetLhs(row), minactivities[rowpos], maxactivities[rowpos], SCIProwGetRhs(row));
-         SCIPdebug( SCIP_CALL( SCIPprintRow(scip, row, NULL) ) );
-
-         /* get direction in which activity must be shifted */
-         assert(SCIPisFeasLT(scip, maxactivities[rowpos], SCIProwGetLhs(row))
-            || SCIPisFeasGT(scip, minactivities[rowpos], SCIProwGetRhs(row)));
-         direction = SCIPisFeasLT(scip, maxactivities[rowpos], SCIProwGetLhs(row)) ? +1 : -1;
-
-         /* search an integer variable that can shift the activity in the necessary direction */
-         SCIP_CALL( selectShifting(scip, sol, row, direction == +1 ? maxactivities[rowpos] : minactivities[rowpos],
-               direction, nincreases, ndecreases, increaseweight, &shiftvar, &oldsolval, &newsolval) );
-      }
-
-      if( shiftvar == NULL && nfrac > 0 )
-      {
-         SCIPdebugMsg(scip, "intshifting heuristic: search rounding variable and try to stay feasible\n");
-         SCIP_CALL( selectEssentialRounding(scip, sol, minobj, lpcands, nlpcands, &shiftvar, &oldsolval, &newsolval) );
-      }
-
-      /* check, whether shifting was possible */
-      if( shiftvar == NULL || SCIPisEQ(scip, oldsolval, newsolval) )
-      {
-         SCIPdebugMsg(scip, "intshifting heuristic:  -> didn't find a shifting variable\n");
-         break;
-      }
-
-      assert(SCIPvarGetType(shiftvar) != SCIP_VARTYPE_CONTINUOUS);
-
-      SCIPdebugMsg(scip, "intshifting heuristic:  -> shift var <%s>[%g,%g], type=%d, oldval=%g, newval=%g, obj=%g\n",
-         SCIPvarGetName(shiftvar), SCIPvarGetLbGlobal(shiftvar), SCIPvarGetUbGlobal(shiftvar), SCIPvarGetType(shiftvar),
-         oldsolval, newsolval, SCIPvarGetObj(shiftvar));
-
-      /* update row activities of globally valid rows */
-      SCIP_CALL( updateActivities(scip, minactivities, maxactivities, violrows, violrowpos, &nviolrows, &nviolfracrows,
-            nfracsinrow, nlprows, shiftvar, oldsolval, newsolval) );
-
-      if( nviolrows >= nprevviolrows )
-         nnonimprovingshifts++;
-      else if( nviolrows < minnviolrows )
-      {
-         minnviolrows = nviolrows;
-         nnonimprovingshifts = 0;
-      }
-
-      /* store new solution value and decrease fractionality counter */
-      SCIP_CALL( SCIPsetSolVal(scip, sol, shiftvar, newsolval) );
-
-      /* update fractionality counter and minimal objective value possible after shifting remaining variables */
-      oldsolvalisfrac = !SCIPisFeasIntegral(scip, oldsolval);
-      obj = SCIPvarGetObj(shiftvar);
-      if( oldsolvalisfrac )
-      {
-         assert(SCIPisFeasIntegral(scip, newsolval));
-         nfrac--;
-         nnonimprovingshifts = 0;
-         minnviolrows = INT_MAX;
-         addFracCounter(nfracsinrow, violrows, violrowpos, &nviolfracrows, nviolrows, nlprows, shiftvar, -1);
-
-         /* the rounding was already calculated into the minobj -> update only if rounding in "wrong" direction */
-         if( obj > 0.0 && newsolval > oldsolval )
-            minobj += obj;
-         else if( obj < 0.0 && newsolval < oldsolval )
-            minobj -= obj;
-      }
-      else
-      {
-         /* update minimal possible objective value */
-         minobj += obj * (newsolval - oldsolval);
-      }
-
-      /* update increase/decrease arrays */
-      if( !oldsolvalisfrac )
-      {
-         probindex = SCIPvarGetProbindex(shiftvar);
-         assert(0 <= probindex && probindex < nvars);
-         increaseweight *= WEIGHTFACTOR;
-         if( newsolval < oldsolval )
-            ndecreases[probindex] += increaseweight;
-         else
-            nincreases[probindex] += increaseweight;
-         if( increaseweight >= 1e+09 )
+         shiftvar = NULL;
+         oldsolval = 0.0;
+         newsolval = 0.0;
+         if( nviolrows > 0 && (nfrac == 0 || nnonimprovingshifts < MAXSHIFTINGS-1) )
          {
-            int i;
+            SCIP_ROW* row;
+            int rowidx;
+            int rowpos;
+            int direction;
 
-            for( i = 0; i < nvars; ++i )
-            {
-               nincreases[i] /= increaseweight;
-               ndecreases[i] /= increaseweight;
-            }
-            increaseweight = 1.0;
+            assert(nviolfracrows == 0 || nfrac > 0);
+            /* violated rows containing fractional variables are preferred; if such a row exists, choose the last one from the list
+             * (at position nviolfracrows - 1) because removing this row will cause one swapping operation less than other rows
+             */
+            if( nviolfracrows > 0 )
+               rowidx = nviolfracrows - 1;
+            else
+               rowidx = SCIPrandomGetInt(heurdata->randnumgen, 0, nviolrows-1);
+
+            assert(0 <= rowidx && rowidx < nviolrows);
+            row = violrows[rowidx];
+            rowpos = SCIProwGetLPPos(row);
+            assert(0 <= rowpos && rowpos < nlprows);
+            assert(violrowpos[rowpos] == rowidx);
+            assert(nfracsinrow[rowpos] == 0 || rowidx == nviolfracrows - 1);
+
+            SCIPdebugMsg(scip, "intshifting heuristic: try to fix violated row <%s>: %g <= [%g,%g] <= %g\n",
+               SCIProwGetName(row), SCIProwGetLhs(row), minactivities[rowpos], maxactivities[rowpos], SCIProwGetRhs(row));
+            SCIPdebug( SCIP_CALL( SCIPprintRow(scip, row, NULL) ) );
+
+            /* get direction in which activity must be shifted */
+            assert(SCIPisFeasLT(scip, maxactivities[rowpos], SCIProwGetLhs(row))
+               || SCIPisFeasGT(scip, minactivities[rowpos], SCIProwGetRhs(row)));
+            direction = SCIPisFeasLT(scip, maxactivities[rowpos], SCIProwGetLhs(row)) ? +1 : -1;
+
+            /* search an integer variable that can shift the activity in the necessary direction */
+            SCIP_CALL( selectShifting(scip, sol, row, direction == +1 ? maxactivities[rowpos] : minactivities[rowpos],
+                  direction, nincreases, ndecreases, increaseweight, &shiftvar, &oldsolval, &newsolval) );
          }
+
+         if( shiftvar == NULL && nfrac > 0 )
+         {
+            SCIPdebugMsg(scip, "intshifting heuristic: search rounding variable and try to stay feasible\n");
+            SCIP_CALL( selectEssentialRounding(scip, sol, minobj, lpcands, nlpcands,
+                  &essmoves, &essmoveptrs, &nessmoves, &firstessmove, &shiftvar, &oldsolval, &newsolval) );
+         }
+
+         /* check, whether shifting was possible */
+         if( shiftvar == NULL || SCIPisEQ(scip, oldsolval, newsolval) )
+         {
+            SCIPdebugMsg(scip, "intshifting heuristic:  -> didn't find a shifting variable\n");
+            break;
+         }
+
+         assert(SCIPvarGetType(shiftvar) != SCIP_VARTYPE_CONTINUOUS);
+
+         SCIPdebugMsg(scip, "intshifting heuristic:  -> shift var <%s>[%g,%g], type=%d, oldval=%g, newval=%g, obj=%g\n",
+            SCIPvarGetName(shiftvar), SCIPvarGetLbGlobal(shiftvar), SCIPvarGetUbGlobal(shiftvar), SCIPvarGetType(shiftvar),
+            oldsolval, newsolval, SCIPvarGetObj(shiftvar));
+
+         /* update row activities of globally valid rows */
+         SCIP_CALL( updateActivities(scip, minactivities, maxactivities, violrows, violrowpos, &nviolrows, &nviolfracrows,
+               nfracsinrow, nlprows, shiftvar, oldsolval, newsolval) );
+
+         if( nviolrows >= nprevviolrows )
+            nnonimprovingshifts++;
+         else if( nviolrows < minnviolrows )
+         {
+            minnviolrows = nviolrows;
+            nnonimprovingshifts = 0;
+         }
+
+         /* store new solution value and decrease fractionality counter */
+         SCIP_CALL( SCIPsetSolVal(scip, sol, shiftvar, newsolval) );
+
+         /* update fractionality counter and minimal objective value possible after shifting remaining variables */
+         oldsolvalisfrac = !SCIPisFeasIntegral(scip, oldsolval);
+         obj = SCIPvarGetObj(shiftvar);
+         if( oldsolvalisfrac )
+         {
+            assert(SCIPisFeasIntegral(scip, newsolval));
+            nfrac--;
+            nnonimprovingshifts = 0;
+            minnviolrows = INT_MAX;
+            addFracCounter(nfracsinrow, violrows, violrowpos, &nviolfracrows, nviolrows, nlprows, shiftvar, -1);
+
+            /* the rounding was already calculated into the minobj -> update only if rounding in "wrong" direction */
+            if( obj > 0.0 && newsolval > oldsolval )
+               minobj += obj;
+            else if( obj < 0.0 && newsolval < oldsolval )
+               minobj -= obj;
+         }
+         else
+         {
+            /* update minimal possible objective value */
+            minobj += obj * (newsolval - oldsolval);
+         }
+
+         /* update increase/decrease arrays */
+         if( !oldsolvalisfrac )
+         {
+            probindex = SCIPvarGetProbindex(shiftvar);
+            assert(0 <= probindex && probindex < nvars);
+            increaseweight *= WEIGHTFACTOR;
+            if( newsolval < oldsolval )
+               ndecreases[probindex] += increaseweight;
+            else
+               nincreases[probindex] += increaseweight;
+            if( increaseweight >= 1e+09 )
+            {
+               int i;
+
+               for( i = 0; i < nvars; ++i )
+               {
+                  nincreases[i] /= increaseweight;
+                  ndecreases[i] /= increaseweight;
+               }
+               increaseweight = 1.0;
+            }
+         }
+
+         SCIPdebugMsg(scip, "intshifting heuristic:  -> nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g)\n",
+            nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj));
       }
 
-      SCIPdebugMsg(scip, "intshifting heuristic:  -> nfrac=%d, nviolrows=%d, obj=%g (best possible obj: %g)\n",
-         nfrac, nviolrows, SCIPgetSolOrigObj(scip, sol), SCIPretransformObj(scip, minobj));
+      if( essmoves != NULL )
+      {
+         SCIPfreeBufferArray(scip, &essmoveptrs);
+         SCIPfreeBufferArray(scip, &essmoves);
+      }
    }
 
    /* check, if the new solution is potentially feasible and solve the LP to calculate values for the continuous
