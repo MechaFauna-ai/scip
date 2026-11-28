@@ -1189,60 +1189,9 @@ SCIP_RETCODE SCIPconflictFlushProofset(
 {
    assert(conflict != NULL);
 
-   if( proofsetGetConftype(conflict->proofset) != SCIP_CONFTYPE_UNKNOWN )
-   {
-      /**@todo implement special handling of conflicts with one variable also for exact solving mode */
-      /* only one variable has a coefficient different to zero, we add this bound change instead of a constraint */
-      if( !set->exact_enable && SCIPproofsetGetNVars(conflict->proofset) == 1 )
-      {
-         SCIP_VAR** vars;
-         SCIP_Real* coefs;
-         int* inds;
-         SCIP_Real rhs;
+   SCIP_Longint oldinfsuccess;
 
-         vars = SCIPprobGetVars(transprob);
-
-         coefs = proofsetGetVals(conflict->proofset);
-         inds = proofsetGetInds(conflict->proofset);
-         rhs = proofsetGetRhs(conflict->proofset);
-
-         SCIP_CALL( tightenSingleVar(conflict, set, stat, tree, blkmem, origprob, transprob, reopt, lp,
-               branchcand, eventqueue, eventfilter, cliquetable, vars[inds[0]], coefs[0], rhs,
-               conflict->proofset->conflicttype, conflict->proofset->validdepth) );
-      }
-      else
-      {
-         SCIP_Bool skipinitialproof = FALSE;
-
-         /* prefer an infeasibility proof
-          *
-          * todo: check whether this is really what we want
-          */
-         if( set->conf_prefinfproof && proofsetGetConftype(conflict->proofset) == SCIP_CONFTYPE_BNDEXCEEDING )
-         {
-            int i;
-
-            for( i = 0; i < conflict->nproofsets; i++ )
-            {
-               if( proofsetGetConftype(conflict->proofsets[i]) == SCIP_CONFTYPE_INFEASLP )
-               {
-                  skipinitialproof = TRUE;
-                  break;
-               }
-            }
-         }
-
-         if( !skipinitialproof )
-         {
-            /* create and add the original proof */
-            SCIP_CALL( createAndAddProofcons(conflict, conflictstore, conflict->proofset, set, stat, origprob, transprob,
-                  tree, reopt, lp, branchcand, eventqueue, eventfilter, cliquetable, blkmem) );
-         }
-      }
-
-      /* clear the proof set anyway */
-      proofsetClear(conflict->proofset);
-   }
+   oldinfsuccess = conflict->ndualproofsinfsuccess;
 
    if( conflict->nproofsets > 0 )
    {
@@ -1285,6 +1234,46 @@ SCIP_RETCODE SCIPconflictFlushProofset(
          SCIPproofsetFree(&conflict->proofsets[i], blkmem);
 
       conflict->nproofsets = 0;
+   }
+
+   if( proofsetGetConftype(conflict->proofset) != SCIP_CONFTYPE_UNKNOWN )
+   {
+      /**@todo implement special handling of conflicts with one variable also for exact solving mode */
+      SCIP_Bool skipinitialproof = (set->conf_prefinfproof
+         && conflict->ndualproofsinfsuccess > oldinfsuccess
+         && (proofsetGetConftype(conflict->proofset) == SCIP_CONFTYPE_BNDEXCEEDING
+            || proofsetGetConftype(conflict->proofset) == SCIP_CONFTYPE_ALTBNDPROOF));
+
+      if( !skipinitialproof )
+      {
+         /* only one variable has a coefficient different to zero, we add this bound change instead of a constraint */
+         if( !set->exact_enable && SCIPproofsetGetNVars(conflict->proofset) == 1 )
+         {
+            SCIP_VAR** vars;
+            SCIP_Real* coefs;
+            int* inds;
+            SCIP_Real rhs;
+
+            vars = SCIPprobGetVars(transprob);
+
+            coefs = proofsetGetVals(conflict->proofset);
+            inds = proofsetGetInds(conflict->proofset);
+            rhs = proofsetGetRhs(conflict->proofset);
+
+            SCIP_CALL( tightenSingleVar(conflict, set, stat, tree, blkmem, origprob, transprob, reopt, lp,
+                  branchcand, eventqueue, eventfilter, cliquetable, vars[inds[0]], coefs[0], rhs,
+                  conflict->proofset->conflicttype, conflict->proofset->validdepth) );
+         }
+         else
+         {
+            /* create and add the original proof */
+            SCIP_CALL( createAndAddProofcons(conflict, conflictstore, conflict->proofset, set, stat, origprob, transprob,
+                  tree, reopt, lp, branchcand, eventqueue, eventfilter, cliquetable, blkmem) );
+         }
+      }
+
+      /* clear the proof set anyway */
+      proofsetClear(conflict->proofset);
    }
 
    return SCIP_OKAY;
@@ -1578,58 +1567,121 @@ SCIP_RETCODE tightenDualproof(
    }
 #endif
 
-   /* remove continuous variable contributing with their global bound
-    *
-    * todo: check whether we also want to do that for bound exceeding proofs, but then we cannot update the
-    *       conflict anymore
+   /* remove continuous (and implied integral) variables contributing with their global bound.
+    * For bound-exceeding proofs, do so when the proof is long / dominated by cancellable variables
+    * and would otherwise be rejected or expensive to propagate; mark modified BNDEXCEEDING proofs
+    * as ALTBNDPROOF so the conflict store does not attempt an invalid side update later.
     */
-   if( !set->exact_enable && proofset->conflicttype == SCIP_CONFTYPE_INFEASLP )
+   if( !set->exact_enable )
    {
-      /* remove all continuous variables that have equal global and local bounds (ub or lb depend on the sign)
-       * from the proof
-       */
+      SCIP_Bool stripcont = (proofset->conflicttype == SCIP_CONFTYPE_INFEASLP);
 
-      for( i = 0; i < nnz && nnz > 1; )
+      if( !stripcont && proofset->conflicttype == SCIP_CONFTYPE_BNDEXCEEDING && nnz > set->conf_minmaxvars )
       {
-         SCIP_Real val;
-         int idx = inds[i];
+         int ncancelable = 0;
 
-         assert(vars[idx] != NULL);
-
-         val = vals[i];
-         assert(!SCIPsetIsZero(set, val));
-
-         /* skip integral variables */
-         if( SCIPvarIsNonimpliedIntegral(vars[idx]) )
+         for( i = 0; i < nnz; ++i )
          {
-            i++;
-            continue;
+            if( !SCIPvarIsNonimpliedIntegral(vars[inds[i]]) )
+               ++ncancelable;
          }
-         else
+
+         stripcont = (ncancelable > 0
+            && (nnz > set->conf_maxvarsfac * transprob->nvars || ncancelable > 2 * (nnz - ncancelable)));
+      }
+
+      if( stripcont )
+      {
+         int ncancelled = 0;
+
+         /* remove all continuous/implied-integral variables that have equal global and local bounds
+          * (ub or lb depend on the sign) from the proof
+          */
+
+         for( i = 0; i < nnz && nnz > 1; )
          {
-            SCIP_Real glbbd;
-            SCIP_Real locbd;
-            SCIP_Bool valid;
+            SCIP_Real val;
+            int idx = inds[i];
 
-            /* get appropriate global and local bounds */
-            glbbd = (val < 0.0 ? SCIPvarGetUbGlobal(vars[idx]) : SCIPvarGetLbGlobal(vars[idx]));
-            locbd = (val < 0.0 ? curvarubs[idx] : curvarlbs[idx]);
+            assert(vars[idx] != NULL);
 
-            if( !SCIPsetIsEQ(set, glbbd, locbd) )
+            val = vals[i];
+            assert(!SCIPsetIsZero(set, val));
+
+            /* skip non-implied integral variables */
+            if( SCIPvarIsNonimpliedIntegral(vars[idx]) )
             {
                i++;
                continue;
             }
+            else
+            {
+               SCIP_Real glbbd;
+               SCIP_Real locbd;
+               SCIP_Real oldrhs;
+               SCIP_Real term;
+               SCIP_Real rounderr;
+               SCIP_Real newrhs;
+               SCIP_Bool valid;
 
-            SCIPsetDebugMsg(set, "-> remove continuous variable <%s>: glb=[%g,%g], loc=[%g,%g], val=%g\n",
-                  SCIPvarGetName(vars[idx]), SCIPvarGetLbGlobal(vars[idx]), SCIPvarGetUbGlobal(vars[idx]),
-                  curvarlbs[idx], curvarubs[idx], val);
+               /* get appropriate global and local bounds */
+               glbbd = (val < 0.0 ? SCIPvarGetUbGlobal(vars[idx]) : SCIPvarGetLbGlobal(vars[idx]));
+               locbd = (val < 0.0 ? curvarubs[idx] : curvarlbs[idx]);
 
-            proofsetCancelVarWithBound(proofset, set, vars[idx], i, &valid);
-            assert(valid); /* this should be always fulfilled at this place */
+               if( !SCIPsetIsEQ(set, glbbd, locbd) )
+               {
+                  i++;
+                  continue;
+               }
 
-            --nnz;
+               oldrhs = proofset->rhs;
+               term = val * glbbd;
+
+               /* skip if product overflows, is huge relative to rhs (catastrophic cancellation),
+                * or would push the conservatively rounded rhs to infinity
+                */
+               if( !isfinite(term) || SCIPsetIsInfinity(set, REALABS(term)) )
+               {
+                  i++;
+                  continue;
+               }
+
+               if( proofset->conflicttype != SCIP_CONFTYPE_INFEASLP
+                  && ((glbbd != 0.0 && REALABS(term) < DBL_MIN)
+                     || REALABS(term) > 1e9 * (1.0 + REALABS(oldrhs))) )
+               {
+                  i++;
+                  continue;
+               }
+
+               rounderr = (glbbd != 0.0 && proofset->conflicttype != SCIP_CONFTYPE_INFEASLP)
+                  ? MAX(DBL_MIN, 4.0 * DBL_EPSILON * (REALABS(oldrhs) + REALABS(term)))
+                  : 0.0;
+               newrhs = (oldrhs - term) + rounderr;
+
+               if( !isfinite(newrhs) || SCIPsetIsInfinity(set, REALABS(newrhs)) )
+               {
+                  i++;
+                  continue;
+               }
+
+               SCIPsetDebugMsg(set, "-> remove continuous variable <%s>: glb=[%g,%g], loc=[%g,%g], val=%g\n",
+                     SCIPvarGetName(vars[idx]), SCIPvarGetLbGlobal(vars[idx]), SCIPvarGetUbGlobal(vars[idx]),
+                     curvarlbs[idx], curvarubs[idx], val);
+
+               proofsetCancelVarWithBound(proofset, set, vars[idx], i, &valid);
+               assert(valid); /* this should be always fulfilled at this place */
+
+               if( rounderr > 0.0 )
+                  proofset->rhs = newrhs;
+
+               --nnz;
+               ++ncancelled;
+            }
          }
+
+         if( ncancelled > 0 && proofset->conflicttype == SCIP_CONFTYPE_BNDEXCEEDING )
+            proofset->conflicttype = SCIP_CONFTYPE_ALTBNDPROOF;
       }
    }
 
