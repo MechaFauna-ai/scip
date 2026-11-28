@@ -449,6 +449,7 @@ add_library(objects_base OBJECT
    scip/presol_dualagg.c
    scip/presol_dualcomp.c
    scip/presol_dualinfer.c
+   scip/presol_enumrow.c
    scip/presol_gateextraction.c
    scip/presol_implics.c
    scip/presol_implint.c
@@ -1039,6 +1040,7 @@ foreach(header_file
       scip/presol_dualagg.h
       scip/presol_dualcomp.h
       scip/presol_dualinfer.h
+      scip/presol_enumrow.h
       scip/presol_gateextraction.h
       scip/presol.h
       scip/presol_implics.h

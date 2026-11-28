@@ -186,6 +186,7 @@
 #include "scip/presol_dualagg.h"
 #include "scip/presol_dualcomp.h"
 #include "scip/presol_dualinfer.h"
+#include "scip/presol_enumrow.h"
 #include "scip/presol_gateextraction.h"
 #include "scip/presol_implics.h"
 #include "scip/presol_implint.h"

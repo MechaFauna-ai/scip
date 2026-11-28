@@ -820,6 +820,7 @@ SCIPPLUGINLIBOBJ=	scip/benders_default.o \
 			scip/presol_dualagg.o\
 			scip/presol_dualcomp.o\
 			scip/presol_dualinfer.o\
+			scip/presol_enumrow.o \
 			scip/presol_gateextraction.o \
 			scip/presol_implics.o \
 			scip/presol_implint.o \
