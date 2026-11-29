@@ -408,6 +408,21 @@ SCIP_DECL_PRESOLEXEC(presolExecEnumrow)
       if( totalwork >= ENUMROW_MAXTOTALWORK || nfails >= ENUMROW_MAXFAILS || SCIPisStopped(scip) )
          break;
 
+      {
+         SCIP_Bool clqcutoff = FALSE;
+
+         /* clean up dirty cliques from prior aggregations/fixings before multi-level probing,
+          * since conflict analysis inside SCIPpropagateProbing calls SCIPshrinkDisjunctiveVarSet
+          * which assumes all unfixed variables remaining in cliques are active (probindex >= 0)
+          */
+         ENUMROW_CHECK( SCIPcleanupCliques(scip, &clqcutoff) );
+         if( clqcutoff )
+         {
+            *result = SCIP_CUTOFF;
+            goto TERMINATE;
+         }
+      }
+
       /* refresh active unfixed binary variables of this row */
       for( i = 0; i < cr->nvars; ++i )
       {
