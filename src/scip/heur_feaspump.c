@@ -1179,7 +1179,8 @@ SCIP_DECL_HEUREXEC(heurExecFeaspump)
       nlpiterations = SCIPgetNLPIterations(scip);
       nlpiterationsleft = MIN(adjustedMaxNLPIterations(maxnlpiterations, nsolsfound, nstallloops), calliterlim)
          - heurdata->nlpiterations;
-      iterlimit = (int)MIN((SCIP_Longint)INT_MAX, MAX(nlpiterationsleft, mincalliter));
+      iterlimit = (int)MIN((SCIP_Longint)INT_MAX,
+         MIN(MAX(nlpiterationsleft, mincalliter), calliterlim - heurdata->nlpiterations));
       SCIPdebugMsg(scip, " -> solve LP with iteration limit %d\n", iterlimit);
 
       if( heurdata->stage3 )
