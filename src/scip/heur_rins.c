@@ -514,9 +514,29 @@ SCIP_DECL_HEUREXEC(heurExecRins)
    /* calculate the maximal number of branching nodes until heuristic is aborted */
    nnodes = (SCIP_Longint)(heurdata->nodesquot * SCIPgetNNodes(scip));
 
-   /* reward RINS if it succeeded often */
-   nnodes = (SCIP_Longint)(nnodes * (SCIPheurGetNBestSolsFound(heur)+1.0)/(SCIPheurGetNCalls(heur) + 1.0));
-   nnodes -= (SCIP_Longint)(100.0 * SCIPheurGetNCalls(heur));  /* count the setup costs for the sub-MIP as 100 nodes */
+   /* reward RINS if it succeeded often; when the dual bound is stalled at the root bound with a
+    * modest primal gap, keep a healthy reward floor so RINS is not starved on primal-limited models
+    */
+   {
+      SCIP_Real reward = (SCIPheurGetNBestSolsFound(heur) + 1.0) / (SCIPheurGetNCalls(heur) + 1.0);
+      SCIP_Real setupcost = 100.0;
+      SCIP_Real dualbound = SCIPgetDualbound(scip);
+      SCIP_Real dualboundroot = SCIPgetDualboundRoot(scip);
+
+      if( SCIPgetNNodes(scip) >= 50
+         && SCIPheurGetNCalls(heur) < 10 + 5 * SCIPheurGetNBestSolsFound(heur)
+         && !SCIPisInfinity(scip, REALABS(dualbound))
+         && !SCIPisInfinity(scip, REALABS(dualboundroot))
+         && REALABS(SCIPrelDiff(dualbound, dualboundroot)) <= 1e-3
+         && SCIPgetGap(scip) <= 0.25 )
+      {
+         reward = MAX(reward, 0.35);
+         setupcost = 25.0;
+      }
+
+      nnodes = (SCIP_Longint)(nnodes * reward);
+      nnodes -= (SCIP_Longint)(setupcost * SCIPheurGetNCalls(heur));  /* count the setup costs for the sub-MIP */
+   }
    nnodes += heurdata->nodesofs;
 
    /* determine the node limit for the current process */
