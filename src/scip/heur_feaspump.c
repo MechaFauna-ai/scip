@@ -95,6 +95,10 @@
                                          */
 
 #define MINLPITER                5000   /**< minimal number of LP iterations allowed in each LP solving call */
+#define MAXROOTBONUSITER       5000LL   /**< cap on root first-call bonus LP iterations when no incumbent exists */
+#define MAXCALLITER           20000LL   /**< maximal LP iterations per feasibility pump call on normal-size LPs */
+#define MINHUGECALLITER        2000LL   /**< floor on per-call LP iteration budget for very large LPs */
+#define HUGELPWORKLIMIT  1000000000LL   /**< target (nrows + ncols) * iters work cap per call on large LPs */
 
 #define DEFAULT_RANDSEED          13    /**< initial random seed */
 
@@ -747,6 +751,10 @@ SCIP_DECL_HEUREXEC(heurExecFeaspump)
 
    SCIP_Longint nlpiterations;    /* number of LP iterations done during one pumping round */
    SCIP_Longint maxnlpiterations; /* maximum number of LP iterations for this heuristic */
+   SCIP_Longint maxcalliter;      /* per-call LP iteration cap scaled by LP size */
+   SCIP_Longint mincalliter;      /* minimal LP iteration limit for each LP resolve in this call */
+   SCIP_Longint calliterlim;      /* cumulative LP iteration ceiling for this call */
+   SCIP_Longint lpsize;           /* rows + cols in current LP */
    SCIP_Longint nsolsfound;       /* number of solutions found by this heuristic */
    SCIP_Longint ncalls;           /* number of calls of this heuristic */
    SCIP_Longint nbestsolsfound;   /* current total number of best solution updates in SCIP */
@@ -845,12 +853,20 @@ SCIP_DECL_HEUREXEC(heurExecFeaspump)
    if( heurdata->nlpiterations >= maxnlpiterations )
       return SCIP_OKAY;
 
+   /* compute LP-size-aware per-call LP iteration cap to avoid burning excessive time on huge LPs */
+   lpsize = (SCIP_Longint)SCIPgetNLPRows(scip) + (SCIP_Longint)SCIPgetNLPCols(scip);
+   maxcalliter = (lpsize > HUGELPWORKLIMIT / MAXCALLITER)
+      ? MAX(MINHUGECALLITER, HUGELPWORKLIMIT / lpsize)
+      : MAXCALLITER;
+   mincalliter = MIN((SCIP_Longint)MINLPITER, maxcalliter);
+   calliterlim = heurdata->nlpiterations + maxcalliter;
+
    /* at the first root call, allow more iterations if there is no feasible solution yet */
    if( SCIPheurGetNCalls(heur) == 0 && SCIPgetNSolsFound(scip) == 0 && SCIPgetDepth(scip) == 0 )
-      maxnlpiterations += nlpiterations;
+      maxnlpiterations += MIN(nlpiterations, MAXROOTBONUSITER);
 
    /* allow at least a certain number of LP iterations in this dive */
-   maxnlpiterations = MAX(maxnlpiterations, heurdata->nlpiterations + MINLPITER);
+   maxnlpiterations = MAX(maxnlpiterations, heurdata->nlpiterations + mincalliter);
 
    /* calculate maximal number of flips and loops */
    maxflips = 3*heurdata->minflips;
@@ -978,7 +994,7 @@ SCIP_DECL_HEUREXEC(heurExecFeaspump)
 
    /* pumping loop */
    while( nfracs > 0
-      && heurdata->nlpiterations < adjustedMaxNLPIterations(maxnlpiterations, nsolsfound, nstallloops)
+      && heurdata->nlpiterations < MIN(adjustedMaxNLPIterations(maxnlpiterations, nsolsfound, nstallloops), calliterlim)
       && nloops < maxloops && nstallloops < maxstallloops
       && !SCIPisStopped(scip) )
    {
@@ -1161,8 +1177,9 @@ SCIP_DECL_HEUREXEC(heurExecFeaspump)
 
       /* the LP with the new (distance) objective is solved */
       nlpiterations = SCIPgetNLPIterations(scip);
-      nlpiterationsleft = adjustedMaxNLPIterations(maxnlpiterations, nsolsfound, nstallloops) - heurdata->nlpiterations;
-      iterlimit = MAX((int)nlpiterationsleft, MINLPITER);
+      nlpiterationsleft = MIN(adjustedMaxNLPIterations(maxnlpiterations, nsolsfound, nstallloops), calliterlim)
+         - heurdata->nlpiterations;
+      iterlimit = (int)MIN((SCIP_Longint)INT_MAX, MAX(nlpiterationsleft, mincalliter));
       SCIPdebugMsg(scip, " -> solve LP with iteration limit %d\n", iterlimit);
 
       if( heurdata->stage3 )
