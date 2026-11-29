@@ -3756,6 +3756,7 @@ SCIP_RETCODE priceAndCutLoop(
    SCIP_Real glblowerbound;
    SCIP_Real bounddist;
    SCIP_Real stalllpobjval;
+   SCIP_Longint rootsepaiters;
    SCIP_Bool separate;
    SCIP_Bool mustprice;
    SCIP_Bool mustsepa;
@@ -3827,6 +3828,7 @@ SCIP_RETCODE priceAndCutLoop(
    SCIP_CALL( updatePrimalRay(blkmem, set, stat, transprob, primal, tree, lp, *lperror) );
 
    /* price-and-cut loop */
+   rootsepaiters = 0;
    npricedcolvars = transprob->ncolvars;
    mustprice = TRUE;
    mustsepa = separate;
@@ -4159,6 +4161,9 @@ SCIP_RETCODE priceAndCutLoop(
                if( !(*cutoff) )
                {
                   SCIP_Real lpobjval;
+                  SCIP_Longint roundstartiters;
+
+                  roundstartiters = stat->nlpiterations;
 
                   /* solve LP (with dual simplex) */
                   SCIPsetDebugMsg(set, "separation: solve LP\n");
@@ -4173,6 +4178,12 @@ SCIP_RETCODE priceAndCutLoop(
                   if( !(*lperror) )
                   {
                      SCIP_Bool stalling;
+                     SCIP_Longint rounditers = stat->nlpiterations - roundstartiters;
+                     SCIP_Bool heavyrootround;
+
+                     rootsepaiters += rounditers;
+                     heavyrootround = root && set->sepa_maxstallroundsroot >= 0
+                        && rounditers >= 5000LL && rootsepaiters >= 30000LL;
 
                      /* propagation might have changed the best bound of loose variables, thereby changing the loose objective value
                       * which is added to the LP value; because of the loose status, the LP might not be reoptimized, but the lower
@@ -4191,6 +4202,13 @@ SCIP_RETCODE priceAndCutLoop(
                         if( root && SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_OPTIMAL )
                            SCIPprobUpdateBestRootSol(transprob, set, stat, lp);
                      }
+
+                     /* on expensive root separation rounds, tighten effective stall limit to avoid burning
+                      * excessive simplex iterations for negligible dual bound progress, while leaving at
+                      * least one final stall round so delayed separators still get their last-round call
+                      */
+                     if( heavyrootround && maxsepastallrounds > 3 && nsepastallrounds < maxsepastallrounds - 2 )
+                        maxsepastallrounds = MAX(3, nsepastallrounds + 2);
 
                      /* check if we are stalling
                       * If we have an LP solution, then we are stalling if
@@ -4213,8 +4231,10 @@ SCIP_RETCODE priceAndCutLoop(
                            stalllpobjval, lpobjval, objreldiff);
 
                         stalling = (stalllpsolstat == SCIP_LPSOLSTAT_OPTIMAL &&
-                            objreldiff <= 1e-04 &&
-                            nfracs >= (0.9 - 0.1 * nsepastallrounds) * stallnfracs);
+                            ((objreldiff <= 1e-04 &&
+                               (heavyrootround || nfracs >= (0.9 - 0.1 * nsepastallrounds) * stallnfracs))
+                            || (root && set->sepa_maxstallroundsroot >= 0
+                               && rootsepaiters >= 150000LL && stat->nseparounds >= 20 && objreldiff <= 1e-02)));
 
                         stalllpobjval = lpobjval;
                         stallnfracs = nfracs;
