@@ -1258,6 +1258,7 @@ SCIP_RETCODE separateCuts(
    SCIP_Real maxslack;
    SCIP_Bool cutoff = FALSE;
    SCIP_Bool wastried;
+   SCIP_Bool hitmaxfails = FALSE;
    int nvars;
    int nintvars;
    int ncontvars;
@@ -1569,6 +1570,7 @@ SCIP_RETCODE separateCuts(
          nfails++;
          if( nfails >= maxfails )
          {
+            hitmaxfails = TRUE;
             break;
          }
       }
@@ -1577,6 +1579,95 @@ SCIP_RETCODE separateCuts(
          nfails = 0;
       }
    }
+
+   /* if the primary root loop broke due to its consecutive-fail budget before reaching untried mixed
+    * integer-continuous rows (e.g., mixed load rows ranked behind many pure-binary rows because of
+    * large continuous coefficients), give up to 25 highest-scoring untried mixed rows a chance
+    */
+   if( depth == 0 && ncontvars > 0 && hitmaxfails && r + 1 < nnonzrows
+      && ntries < maxtries && ncuts < maxsepacuts && !cutoff && !SCIPisStopped(scip) )
+   {
+      enum { MAX_MIXED_RESERVE = 25 };
+      int topmixedrows[MAX_MIXED_RESERVE];
+      SCIP_Real topmixedscores[MAX_MIXED_RESERVE];
+      int nmixed = 0;
+      int k;
+
+      for( k = r + 1; k < nnonzrows; ++k )
+      {
+         int rowidx = roworder[k];
+         SCIP_ROW* row = rows[rowidx];
+         SCIP_COL** cols = SCIProwGetCols(row);
+         SCIP_Real* vals = SCIProwGetVals(row);
+         int nlpnonz = SCIProwGetNLPNonz(row);
+         SCIP_Real fracsum = 0.0;
+         SCIP_Real intnorm2 = 0.0;
+         SCIP_Bool hasint = FALSE;
+         SCIP_Bool hascont = FALSE;
+         int c;
+
+         for( c = 0; c < nlpnonz; ++c )
+         {
+            SCIP_VAR* var = SCIPcolGetVar(cols[c]);
+
+            fracsum += REALABS(vals[c] * fractionalities[SCIPvarGetProbindex(var)]);
+            if( SCIPvarIsIntegral(var) )
+            {
+               hasint = TRUE;
+               intnorm2 += vals[c] * vals[c];
+            }
+            else
+            {
+               hascont = TRUE;
+            }
+         }
+
+         if( hasint && hascont && fracsum > 0.0 && isfinite(intnorm2) && intnorm2 > 0.0 )
+         {
+            SCIP_Real score = fracsum / MAX(sqrt(intnorm2), 0.1);
+            int pos;
+
+            if( nmixed < MAX_MIXED_RESERVE )
+            {
+               pos = nmixed++;
+            }
+            else if( score > topmixedscores[MAX_MIXED_RESERVE - 1] )
+            {
+               pos = MAX_MIXED_RESERVE - 1;
+            }
+            else
+               continue;
+
+            while( pos > 0 && score > topmixedscores[pos - 1] )
+            {
+               topmixedscores[pos] = topmixedscores[pos - 1];
+               topmixedrows[pos] = topmixedrows[pos - 1];
+               --pos;
+            }
+            topmixedscores[pos] = score;
+            topmixedrows[pos] = rowidx;
+         }
+      }
+
+      for( k = 0; k < nmixed && ntries < maxtries && ncuts < maxsepacuts && !SCIPisStopped(scip); ++k )
+      {
+         SCIP_CALL( aggregation(scip, &aggrdata, sepa, sol, allowlocal, rowlhsscores, rowrhsscores,
+               topmixedrows[k], maxaggrs, &wastried, &cutoff, cutresult, FALSE, &ncuts) );
+
+         if( sepadata->trynegscaling && !cutoff )
+         {
+            SCIP_CALL( aggregation(scip, &aggrdata, sepa, sol, allowlocal, rowlhsscores, rowrhsscores,
+                  topmixedrows[k], maxaggrs, &wastried, &cutoff, cutresult, TRUE, &ncuts) );
+         }
+
+         if( cutoff )
+            break;
+
+         if( wastried )
+            ++ntries;
+      }
+   }
+
  TERMINATE:
    /* free data structure */
    destroyAggregationData(scip, &aggrdata);
