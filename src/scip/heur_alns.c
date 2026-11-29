@@ -2429,7 +2429,8 @@ SCIP_DECL_HEUREXEC(heurExecAlns)
       if( heurdata->lastlpiters < 0 )
          heurdata->lastlpiters = nlpiters;
 
-      efforttrigger = (depth > 0 && (nlpiters - heurdata->lastlpiters) >= EFFORT_LPITERS);
+      efforttrigger = (depth > 0 && (nlpiters - heurdata->lastlpiters) >= EFFORT_LPITERS
+         && (SCIPgetNSols(scip) == 0 || SCIPgetGap(scip) > 0.005));
 
       if( depth > 0 && SCIPheurGetFreq(heur) == 1
          && (depth < freqofs || ((depth - freqofs) % EFFORT_DEPTHFREQ) != 0) && !efforttrigger )
