@@ -524,6 +524,7 @@ SCIP_DECL_HEUREXEC(heurExecRins)
       SCIP_Real dualboundroot = SCIPgetDualboundRoot(scip);
 
       if( SCIPgetNNodes(scip) >= 50
+         && SCIPheurGetNCalls(heur) < 10 + 5 * SCIPheurGetNBestSolsFound(heur)
          && !SCIPisInfinity(scip, REALABS(dualbound))
          && !SCIPisInfinity(scip, REALABS(dualboundroot))
          && REALABS(SCIPrelDiff(dualbound, dualboundroot)) <= 1e-3
