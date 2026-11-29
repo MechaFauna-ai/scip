@@ -108,6 +108,7 @@
                                          *   and its tightest bound in the current aggregation */
 #define DEFAULT_AGGRINTVARS       FALSE /**< should general integer variables without binary variable bounds be aggregated out? */
 #define DEFAULT_VARTYPEUSEVBDS         2 /**< variable types up to which variable bound substitution is used in cMIR (exclusive) */
+#define DEFAULT_PUREINTROOT        TRUE /**< automatically enable aggrintvars and vartypeusevbds=5 at root on pure-integer problems with binary and general-integer vars? */
 #define DEFAULT_TRYNEGSCALING      TRUE /**< should negative values also be tested in scaling? */
 #define DEFAULT_FIXINTEGRALRHS     TRUE /**< should an additional variable be complemented if f0 = 0? */
 #define DEFAULT_DYNAMICCUTS        TRUE /**< should generated cuts be removed from the LP if they are no longer tight? */
@@ -154,7 +155,10 @@ struct SCIP_SepaData
    SCIP_Bool             sepknapsackcover;   /**< whether knapsack cover cuts should be separated in the current call */
    SCIP_Bool             sepcmir;            /**< whether cMIR cuts should be separated in the current call */
    SCIP_Bool             aggrintvars;        /**< should general integer variables without binary variable bounds be aggregated out? */
+   SCIP_Bool             pureintroot;        /**< auto-enable aggrintvars and vartypeusevbds=5 at root on pure-int+bin problems? */
+   SCIP_Bool             curaggrintvars;     /**< effective aggrintvars setting for the current separation call */
    int                   vartypeusevbds;     /**< variable types for which variable bound substitution is allowed in cMIR */
+   int                   curvartypeusevbds;  /**< effective vartypeusevbds setting for the current separation call */
    SCIP_SEPA*            cmir;               /**< separator for adding cmir cuts */
    SCIP_SEPA*            flowcover;          /**< separator for adding flowcover cuts */
    SCIP_SEPA*            knapsackcover;      /**< separator for adding knapsack cover cuts */
@@ -708,7 +712,7 @@ SCIP_RETCODE aggregateIntegerVar(
       /* variables with binary variable bounds are left to cMIR's bound substitution, if it covers general integers
        * (section 4: vartypeusevbds >= 5)
        */
-      if( !SCIPvarIsInLP(var) || (sepadata->vartypeusevbds >= 5 && hasBinaryVbds(var)) )
+      if( !SCIPvarIsInLP(var) || (sepadata->curvartypeusevbds >= 5 && hasBinaryVbds(var)) )
          continue;
 
       solval = SCIPgetSolVal(scip, sol, var);
@@ -815,7 +819,7 @@ SCIP_RETCODE aggregateNextRow(
    if( nbadvars == 0 )
    {
       /* no continuous variable left to cancel: try to cancel a general integer variable without binary variable bounds */
-      if( sepadata->aggrintvars )
+      if( sepadata->curaggrintvars )
       {
          SCIP_CALL( aggregateIntegerVar(scip, sepadata, sol, allowlocal, rowlhsscores, rowrhsscores, aggrrow, naggrs,
                success) );
@@ -1098,7 +1102,7 @@ SCIP_RETCODE aggregation(
       SCIPinitCutGenParams(&params);
       params.allowlocal = allowlocal;
       params.maxtestdelta = maxtestdelta;
-      params.vartypeusevbds = sepadata->vartypeusevbds;
+      params.vartypeusevbds = sepadata->curvartypeusevbds;
 
       /* set enabled methods */
       methods = SCIP_CUTGENMETHOD_NONE;
@@ -1333,6 +1337,17 @@ SCIP_RETCODE separateCuts(
    /* nothing to do, if problem has no variables */
    if( nvars == 0 )
       return SCIP_OKAY;
+
+   /* on pure-integer problems (no non-implied continuous variables) with both binary and general integer
+    * variables, enable root-only integer aggregation and integer variable-bound substitution in cMIR
+    */
+   {
+      SCIP_Bool pureintmode = (depth == 0 && sepadata->pureintroot
+         && SCIPgetNContVars(scip) == 0 && SCIPgetNIntVars(scip) > 0 && SCIPgetNBinVars(scip) > 0);
+
+      sepadata->curaggrintvars = sepadata->aggrintvars || pureintmode;
+      sepadata->curvartypeusevbds = pureintmode ? MAX(sepadata->vartypeusevbds, 5) : sepadata->vartypeusevbds;
+   }
 
    SCIPdebugMsg(scip, "separating c-MIR cuts\n");
 
@@ -1707,6 +1722,8 @@ SCIP_RETCODE SCIPincludeSepaAggregation(
 
    /* create cmir separator data */
    SCIP_CALL( SCIPallocBlockMemory(scip, &sepadata) );
+   sepadata->curaggrintvars = DEFAULT_AGGRINTVARS;
+   sepadata->curvartypeusevbds = DEFAULT_VARTYPEUSEVBDS;
 
    /* include dummy separators */
    SCIP_CALL( SCIPincludeSepaBasic(scip, &sepadata->flowcover, "flowcover", "separator for flowcover cuts", -100000, SEPA_FREQ, 0.0,
@@ -1837,6 +1854,10 @@ SCIP_RETCODE SCIPincludeSepaAggregation(
          "separating/" SEPA_NAME "/vartypeusevbds",
          "variable types (0: cont, 1: cont implint, 2: int implint, 3: bin implint, 4: int) up to which variable bound substitution is used in cMIR (exclusive)",
          &sepadata->vartypeusevbds, TRUE, DEFAULT_VARTYPEUSEVBDS, 0, 5, NULL, NULL) );
+   SCIP_CALL( SCIPaddBoolParam(scip,
+         "separating/" SEPA_NAME "/pureintroot",
+         "automatically enable aggrintvars and vartypeusevbds=5 at the root node when no continuous variables exist and both binary and general integer variables are present?",
+         &sepadata->pureintroot, TRUE, DEFAULT_PUREINTROOT, NULL, NULL) );
    SCIP_CALL( SCIPaddBoolParam(scip,
          "separating/" SEPA_NAME "/fixintegralrhs",
          "should an additional variable be complemented if f0 = 0?",
