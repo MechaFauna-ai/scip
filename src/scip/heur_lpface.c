@@ -487,12 +487,18 @@ SCIP_RETCODE setSubscipLimits(
          ? SCIP_LONGINT_MAX : curiters + runiters;
 
       /* also cap individual sub-SCIP LP solves so a single slow LP cannot overrun the iteration budget */
-      SCIP_CALL( SCIPgetLongintParam(subscip, "lp/iterlim", &curiterlim) );
-      if( curiterlim < 0 || curiterlim > runiters )
-         SCIP_CALL( SCIPsetLongintParam(subscip, "lp/iterlim", runiters) );
-      SCIP_CALL( SCIPgetLongintParam(subscip, "lp/rootiterlim", &currootiterlim) );
-      if( currootiterlim < 0 || currootiterlim > runiters )
-         SCIP_CALL( SCIPsetLongintParam(subscip, "lp/rootiterlim", runiters) );
+      if( !SCIPisParamFixed(subscip, "lp/iterlim") )
+      {
+         SCIP_CALL( SCIPgetLongintParam(subscip, "lp/iterlim", &curiterlim) );
+         if( curiterlim < 0 || curiterlim > runiters )
+            SCIP_CALL( SCIPsetLongintParam(subscip, "lp/iterlim", runiters) );
+      }
+      if( !SCIPisParamFixed(subscip, "lp/rootiterlim") )
+      {
+         SCIP_CALL( SCIPgetLongintParam(subscip, "lp/rootiterlim", &currootiterlim) );
+         if( currootiterlim < 0 || currootiterlim > runiters )
+            SCIP_CALL( SCIPsetLongintParam(subscip, "lp/rootiterlim", runiters) );
+      }
    }
 
    /* set also the other two limits */
