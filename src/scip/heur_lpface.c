@@ -475,12 +475,24 @@ SCIP_RETCODE setSubscipLimits(
    heurdata->nodelimit = (SCIP_Real)nodelimit;
    {
       SCIP_Longint runnodes = nodelimit - SCIPgetNNodes(subscip);
-      SCIP_Longint runiters = (runnodes >= SCIP_LONGINT_MAX / 200LL)
-         ? SCIP_LONGINT_MAX : MAX(50000LL, 200LL * runnodes);
-      SCIP_Longint curiters = SCIPgetNLPIterations(subscip);
+      SCIP_Longint runiters = (runnodes >= SCIP_LONGINT_MAX / 50LL)
+         ? SCIP_LONGINT_MAX : MAX(8000LL, 50LL * runnodes);
+      SCIP_STAGE substage = SCIPgetStage(subscip);
+      SCIP_Longint curiters = (substage >= SCIP_STAGE_PRESOLVING && substage <= SCIP_STAGE_SOLVED)
+         ? SCIPgetNLPIterations(subscip) : 0LL;
+      SCIP_Longint curiterlim;
+      SCIP_Longint currootiterlim;
 
       heurdata->lpiterlimit = (curiters > SCIP_LONGINT_MAX - runiters)
          ? SCIP_LONGINT_MAX : curiters + runiters;
+
+      /* also cap individual sub-SCIP LP solves so a single slow LP cannot overrun the iteration budget */
+      SCIP_CALL( SCIPgetLongintParam(subscip, "lp/iterlim", &curiterlim) );
+      if( curiterlim < 0 || curiterlim > runiters )
+         SCIP_CALL( SCIPsetLongintParam(subscip, "lp/iterlim", runiters) );
+      SCIP_CALL( SCIPgetLongintParam(subscip, "lp/rootiterlim", &currootiterlim) );
+      if( currootiterlim < 0 || currootiterlim > runiters )
+         SCIP_CALL( SCIPsetLongintParam(subscip, "lp/rootiterlim", runiters) );
    }
 
    /* set also the other two limits */
@@ -723,7 +735,7 @@ SCIP_DECL_EVENTEXEC(eventExecLpface)
    assert(eventhdlr != NULL);
    assert(eventdata != NULL);
    assert(event != NULL);
-   assert(SCIPeventGetType(event) & SCIP_EVENTTYPE_LPSOLVED);
+   assert(SCIPeventGetType(event) & (SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_NODESOLVED));
 
    SCIP_STRINGEQ( SCIPeventhdlrGetName(eventhdlr), EVENTHDLR_NAME, SCIP_INVALIDCALL );
 
@@ -732,7 +744,7 @@ SCIP_DECL_EVENTEXEC(eventExecLpface)
 
    /* interrupt solution process of sub-SCIP */
    if( SCIPgetNLPs(scip) > heurdata->lplimfac * heurdata->nodelimit
-      || SCIPgetNLPIterations(scip) > heurdata->lpiterlimit )
+      || SCIPgetNLPIterations(scip) >= heurdata->lpiterlimit )
    {
       SCIPdebugMsg(scip, "interrupt after %" SCIP_LONGINT_FORMAT " LPs (%" SCIP_LONGINT_FORMAT " LP iters)\n",
          SCIPgetNLPs(scip), SCIPgetNLPIterations(scip));
@@ -877,9 +889,9 @@ SCIP_RETCODE solveSubscipLpface(
       return SCIP_OKAY;
    }
 
-   /* catch LP events of sub-SCIP */
+   /* catch LP and node events of sub-SCIP (NODESOLVED also catches LP iteration-limit terminations) */
    SCIP_CALL( SCIPtransformProb(subscip) );
-   SCIP_CALL( SCIPcatchEvent(subscip, SCIP_EVENTTYPE_LPSOLVED, eventhdlr, (SCIP_EVENTDATA*) heurdata, NULL) );
+   SCIP_CALL( SCIPcatchEvent(subscip, SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_NODESOLVED, eventhdlr, (SCIP_EVENTDATA*) heurdata, NULL) );
 
 #ifdef WRITELPFACEPROB
    {
