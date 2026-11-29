@@ -65,9 +65,10 @@
 struct SCIP_PresolData
 {
    int                   lastncliques;       /**< clique count at last execution */
+   int                   cumulativelifted;   /**< cumulative lifted nonzeros across calls in current solving run */
    int                   maxwork;            /**< maximal work units per call */
    int                   maxliftpercons;     /**< maximal lifted variables per constraint */
-   int                   maxtotalnewnnz;     /**< maximal total lifted nonzeros per call */
+   int                   maxtotalnewnnz;     /**< maximal total lifted nonzeros across calls */
    int                   maxconssize;        /**< maximal constraint size to process */
 };
 
@@ -115,6 +116,7 @@ SCIP_DECL_PRESOLINIT(presolInitCliquelift)
    assert(presoldata != NULL);
 
    presoldata->lastncliques = -1;
+   presoldata->cumulativelifted = 0;
 
    return SCIP_OKAY;
 }
@@ -129,6 +131,7 @@ SCIP_DECL_PRESOLINITPRE(presolInitpreCliquelift)
    assert(presoldata != NULL);
 
    presoldata->lastncliques = -1;
+   presoldata->cumulativelifted = 0;
 
    return SCIP_OKAY;
 }
@@ -154,7 +157,7 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
    int stamp;
    int candsize;
    int totallifted;
-   int work;
+   SCIP_Longint work;
    int c;
 
    assert(scip != NULL);
@@ -173,8 +176,8 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
    if( ncliques <= 0 )
       return SCIP_OKAY;
 
-   /* skip if clique table has not grown since last call */
-   if( ncliques == presoldata->lastncliques )
+   /* skip if clique table has not grown since last call or cumulative lift cap reached */
+   if( ncliques == presoldata->lastncliques || presoldata->cumulativelifted >= presoldata->maxtotalnewnnz )
       return SCIP_OKAY;
 
    setppchdlr = SCIPfindConshdlr(scip, "setppc");
@@ -202,7 +205,7 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
    SCIP_CALL( SCIPallocClearBufferArray(scip, &litseen, 2 * nprobvars) );
 
    stamp = 0;
-   totallifted = 0;
+   totallifted = presoldata->cumulativelifted;
    work = 0;
 
    for( c = 0; c < nconss && !SCIPisStopped(scip); ++c )
@@ -383,7 +386,12 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
          keep = 0;
          for( k = 0; k < ncands; ++k )
          {
-            ++work;
+            int nclq1 = SCIPvarGetNCliques(litvars[i], litvals[i]);
+            int nclq2 = SCIPvarGetNCliques(candvars[k], candvals[k]);
+
+            work += 1 + MIN(nclq1, nclq2);
+            if( work >= presoldata->maxwork )
+               break;
             if( SCIPvarsHaveCommonClique(litvars[i], litvals[i], candvars[k], candvals[k], TRUE) )
             {
                candvars[keep] = candvars[k];
@@ -456,7 +464,15 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
             ok = TRUE;
             for( e = 0; e < next; ++e )
             {
-               ++work;
+               int nclq1 = SCIPvarGetNCliques(extvars[e], extvals[e]);
+               int nclq2 = SCIPvarGetNCliques(w, wval);
+
+               work += 1 + MIN(nclq1, nclq2);
+               if( work >= presoldata->maxwork )
+               {
+                  ok = FALSE;
+                  break;
+               }
                if( extvars[e] == w || !SCIPvarsHaveCommonClique(extvars[e], extvals[e], w, wval, TRUE) )
                {
                   ok = FALSE;
@@ -522,10 +538,13 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
       }
    }
 
+   presoldata->cumulativelifted = totallifted;
+
    if( work < presoldata->maxwork && totallifted < presoldata->maxtotalnewnnz && !SCIPisStopped(scip) )
       presoldata->lastncliques = SCIPgetNCliques(scip);
 
  TERMINATE:
+   presoldata->cumulativelifted = totallifted;
    SCIPfreeBufferArray(scip, &litseen);
    SCIPfreeBufferArray(scip, &varseen);
    SCIPfreeBufferArray(scip, &extvals);
