@@ -80,18 +80,20 @@
 #define SEPA_NAME              "modk"
 #define SEPA_DESC              "mod-k cuts separator for small primes k"
 #define SEPA_PRIORITY             -6100
-#define SEPA_FREQ                    -1 /**< off by default (opt-in): +2 solved but 5.6% slower on MIPLIB 2017 (final benchmark) */
+#define SEPA_FREQ                     0 /**< root-only on compact problems (guarded by maxvars/maxsysrows) */
 #define SEPA_MAXBOUNDDIST           1.0
 #define SEPA_USESSUBSCIP          FALSE
 #define SEPA_DELAY                FALSE
 
-#define DEFAULT_MAXROUNDS             5 /**< maximal number of mod-k separation rounds per node (-1: unlimited) */
-#define DEFAULT_MAXROUNDSROOT        -1 /**< maximal number of mod-k separation rounds in the root node (-1: unlimited) */
+#define DEFAULT_MAXROUNDS             0 /**< maximal number of mod-k separation rounds per node (-1: unlimited) */
+#define DEFAULT_MAXROUNDSROOT        10 /**< maximal number of mod-k separation rounds in the root node (-1: unlimited) */
 #define DEFAULT_MAXSEPACUTS          50 /**< maximal number of mod-k cuts separated per separation round */
 #define DEFAULT_MAXSEPACUTSROOT     200 /**< maximal number of mod-k cuts separated per separation round in root node */
 #define DEFAULT_MAXCUTCANDS        2000 /**< maximal number of mod-k cut candidates collected per separation round */
 #define DEFAULT_MAXSOLS             500 /**< maximal number of GF(k) solutions enumerated per k and separation round */
-#define DEFAULT_USEMOD2           FALSE /**< should also mod-2 cuts be separated (usually done by zerohalf)? */
+#define DEFAULT_MAXVARS             500 /**< maximal number of active problem variables to run mod-k separation (-1: unlimited) */
+#define DEFAULT_MAXSYSROWS         1500 /**< maximal number of tight rows in the mod-k system (-1: unlimited) */
+#define DEFAULT_USEMOD2            TRUE /**< should also mod-2 cuts be separated (usually done by zerohalf)? */
 #define DEFAULT_STOPATFIRSTK      FALSE /**< should the separation stop at the first k that produced cuts? */
 #define DEFAULT_CMIRHEUR           TRUE /**< should the cMIR scaling heuristic be tried on the aggregations? */
 #define DEFAULT_MAXCMIRHEUR          20 /**< maximal number of aggregations per call on which the cMIR heuristic is tried */
@@ -127,6 +129,8 @@ struct SCIP_SepaData
    int                   maxsepacutsroot;    /**< maximal number of cuts separated per separation round in root node */
    int                   maxcutcands;        /**< maximal number of cut candidates collected per separation round */
    int                   maxsols;            /**< maximal number of GF(k) solutions enumerated per k and round */
+   int                   maxvars;            /**< maximal number of active problem variables (-1: unlimited) */
+   int                   maxsysrows;         /**< maximal number of tight rows in the mod-k system (-1: unlimited) */
    int                   initseed;           /**< initial seed for the random number generator */
    SCIP_Bool             usemod2;            /**< should also mod-2 cuts be separated? */
    SCIP_Bool             stopatfirstk;       /**< should the separation stop at the first k that produced cuts? */
@@ -1141,7 +1145,9 @@ static
 SCIP_RETCODE buildRowSystem(
    SCIP*                 scip,               /**< SCIP data structure */
    MODKROWSYSTEM*        sys,                /**< row system to fill */
-   SCIP_Bool             allowlocal          /**< are local rows allowed? */
+   SCIP_Bool             allowlocal,         /**< are local rows allowed? */
+   int                   maxsysrows,         /**< maximal number of tight rows allowed (-1: unlimited) */
+   SCIP_Bool*            limitexceeded       /**< pointer to store whether maxsysrows was exceeded */
    )
 {
    SCIP_COL** cols;
@@ -1154,11 +1160,17 @@ SCIP_RETCODE buildRowSystem(
    SCIP_Real* scalevals;
    SCIP_Real feastol;
    SCIP_Real epsilon;
+   SCIP_Longint totalnnz;
+   SCIP_Longint maxentries;
    int ncols;
    int nrows;
+   int rowssize;
    int maxintrowlen;
    int entriessize;
    int i;
+
+   assert(limitexceeded != NULL);
+   *limitexceeded = FALSE;
 
    BMSclearMemory(sys);
 
@@ -1167,6 +1179,12 @@ SCIP_RETCODE buildRowSystem(
 
    if( ncols == 0 || nrows == 0 )
       return SCIP_OKAY;
+
+   if( maxsysrows == 0 )
+   {
+      *limitexceeded = TRUE;
+      return SCIP_OKAY;
+   }
 
    feastol = SCIPfeastol(scip);
    epsilon = SCIPepsilon(scip);
@@ -1212,18 +1230,34 @@ SCIP_RETCODE buildRowSystem(
       }
    }
 
-   entriessize = 0;
-   for( i = 0; i < nrows; ++i )
-      entriessize += SCIProwGetNLPNonz(rows[i]);
+   rowssize = (maxsysrows > 0) ? MIN(nrows, maxsysrows) : nrows;
 
-   entriessize = MAX(entriessize, 1);
-   sys->rowssize = nrows;
+   totalnnz = 0;
+   for( i = 0; i < nrows; ++i )
+      totalnnz += SCIProwGetNLPNonz(rows[i]);
+
+   maxentries = (SCIP_Longint)rowssize * (SCIP_Longint)MIN(ncols, maxintrowlen);
+   maxentries = MIN(totalnnz, maxentries);
+   maxentries = MAX(maxentries, (SCIP_Longint)1);
+   if( maxentries > INT_MAX )
+   {
+      *limitexceeded = TRUE;
+      SCIPfreeBufferArray(scip, &scalevals);
+      SCIPfreeBufferArray(scip, &eqofcol);
+      SCIPfreeBufferArray(scip, &cisint);
+      SCIPfreeBufferArray(scip, &csign);
+      SCIPfreeBufferArray(scip, &shift);
+      SCIPfreeBufferArray(scip, &tval);
+      return SCIP_OKAY;
+   }
+   entriessize = (int)maxentries;
+   sys->rowssize = rowssize;
    sys->entriessize = entriessize;
-   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->rows, nrows) );
-   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->sign, nrows) );
-   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->scale, nrows) );
-   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->rhs, nrows) );
-   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->beg, nrows + 1) );
+   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->rows, rowssize) );
+   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->sign, rowssize) );
+   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->scale, rowssize) );
+   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->rhs, rowssize) );
+   SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->beg, rowssize + 1) );
    SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->eqind, entriessize) );
    SCIP_CALL( SCIPallocBlockMemoryArray(scip, &sys->val, entriessize) );
    sys->beg[0] = 0;
@@ -1345,6 +1379,28 @@ SCIP_RETCODE buildRowSystem(
          continue;
 
       intrhs = (SCIP_Longint) SCIPround(scip, intscale * transrhs);
+
+      if( maxsysrows > 0 && sys->nrows >= maxsysrows )
+      {
+         for( j = 0; j < rowlen; ++j )
+         {
+            int c = SCIPcolGetLPPos(rowcols[j]);
+
+            if( !cisint[c] || tval[c] <= feastol )
+               continue;
+
+            if( REALABS(intscale * sign * csign[c] * rowvals[j]) > 1e+15 )
+            {
+               skip = TRUE;
+               break;
+            }
+         }
+         if( skip )
+            continue;
+
+         *limitexceeded = TRUE;
+         break;
+      }
 
       /* store entries */
       start = sys->beg[sys->nrows];
@@ -1483,6 +1539,7 @@ SCIP_DECL_SEPAEXECLP(sepaExeclpModk)
    MODKROWSYSTEM sys;
    MODKCUTCONTEXT ctx;
    SCIP_Bool cutoff = FALSE;
+   SCIP_Bool limitexceeded = FALSE;
    int ncalls;
    int maxsepacuts;
    int nselected;
@@ -1515,11 +1572,21 @@ SCIP_DECL_SEPAEXECLP(sepaExeclpModk)
    if( maxsepacuts == 0 || sepadata->maxcutcands == 0 )
       return SCIP_OKAY;
 
+   if( sepadata->maxvars >= 0 && SCIPgetNVars(scip) > sepadata->maxvars )
+      return SCIP_OKAY;
+
+   SCIP_CALL( buildRowSystem(scip, &sys, allowlocal, sepadata->maxsysrows, &limitexceeded) );
+
+   SCIPdebugMsg(scip, "mod-k system: %d rows, %d columns, %d entries (limitexceeded=%u)\n",
+      sys.nrows, sys.neqs, sys.nentries, limitexceeded);
+
+   if( limitexceeded )
+   {
+      freeRowSystem(scip, &sys);
+      return SCIP_OKAY;
+   }
+
    *result = SCIP_DIDNOTFIND;
-
-   SCIP_CALL( buildRowSystem(scip, &sys, allowlocal) );
-
-   SCIPdebugMsg(scip, "mod-k system: %d rows, %d columns, %d entries\n", sys.nrows, sys.neqs, sys.nentries);
 
    if( sys.nrows > 0 )
    {
@@ -1671,6 +1738,14 @@ SCIP_RETCODE SCIPincludeSepaModk(
          "separating/" SEPA_NAME "/maxsols",
          "maximal number of GF(k) solutions (row weight vectors) enumerated per modulus and separation round",
          &sepadata->maxsols, FALSE, DEFAULT_MAXSOLS, 1, INT_MAX, NULL, NULL) );
+   SCIP_CALL( SCIPaddIntParam(scip,
+         "separating/" SEPA_NAME "/maxvars",
+         "maximal number of active problem variables to run mod-k separation (-1: unlimited)",
+         &sepadata->maxvars, TRUE, DEFAULT_MAXVARS, -1, INT_MAX, NULL, NULL) );
+   SCIP_CALL( SCIPaddIntParam(scip,
+         "separating/" SEPA_NAME "/maxsysrows",
+         "maximal number of tight rows in the mod-k system (-1: unlimited)",
+         &sepadata->maxsysrows, TRUE, DEFAULT_MAXSYSROWS, -1, INT_MAX, NULL, NULL) );
    SCIP_CALL( SCIPaddIntParam(scip,
          "separating/" SEPA_NAME "/initseed",
          "initial seed used for random tie-breaking in cut selection",
