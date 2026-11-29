@@ -95,6 +95,7 @@
 #define DEFAULT_ONLYBEFORENODE FALSE     /**< should run before presolving be skipped? */
 #define DEFAULT_ONLYWITHOUTSOL FALSE     /**< should run with solution be skipped? */
 #define BEFOREPRESOL_MAXEFFORT 60000000LL /**< cap total effort before presolving (~0.5s max) */
+#define POSTPRESOL_MAXEFFORT  100000000LL /**< cap total effort after presolving on huge/dense models */
 
 /*
  * Data structures
@@ -186,8 +187,11 @@ struct FJ_Solver
    int                   goodvarssize;       /**< size of good vars array */
    int*                  goodvarssetidx;     /**< mapping from variable to index in goodvarsset */
    SCIP_Real*            incumbentassignment;/**< incumbent assignment */
+   SCIP_Real*            bestassignment;     /**< cached best feasible assignment found during this run */
    SCIP_Real             incumbentobj;       /**< current objective value of incumbent assignment */
    SCIP_Real             bestobj;            /**< best feasible objective value found during this run */
+   SCIP_Real             lastsubmittedobj;   /**< objective value of last solution submitted to SCIP */
+   SCIP_Bool             hasunsubmitted;     /**< whether bestassignment is strictly better than last submitted */
    SCIP_Real*            act;                /**< per-constraint current activity */
    int*                  unsatidxs;          /**< violated constraint indices */
    int                   nunsat;             /**< number of violated constraints */
@@ -587,8 +591,11 @@ SCIP_RETCODE fjSolverCreate(
       solv->goodvarssetidx[i] = -1;
 
    solv->incumbentassignment = NULL;
+   solv->bestassignment = NULL;
    solv->incumbentobj = 0.0;
    solv->bestobj = SCIPinfinity(scip);
+   solv->lastsubmittedobj = SCIPinfinity(scip);
+   solv->hasunsubmitted = FALSE;
    solv->act = NULL;
    solv->unsatidxs = NULL;
    solv->nunsat = 0;
@@ -628,6 +635,10 @@ SCIP_RETCODE fjSolverResetIncumbent(
    if( solver->incumbentassignment == NULL )
    {
       SCIP_CALL( SCIPallocBlockMemoryArray(scip, &solver->incumbentassignment, problem->nvars) );
+   }
+   if( solver->bestassignment == NULL )
+   {
+      SCIP_CALL( SCIPallocBlockMemoryArray(scip, &solver->bestassignment, problem->nvars) );
    }
    if( solver->act == NULL )
    {
@@ -733,6 +744,8 @@ SCIP_RETCODE fjSolverFree(
       SCIPfreeBlockMemoryArray(scip, &solv->unsatidxs, solv->unsatidxssize);
    if( solv->act != NULL )
       SCIPfreeBlockMemoryArray(scip, &solv->act, solv->problem->nconstraints);
+   if( solv->bestassignment != NULL )
+      SCIPfreeBlockMemoryArray(scip, &solv->bestassignment, solv->problem->nvars);
    if( solv->incumbentassignment != NULL )
       SCIPfreeBlockMemoryArray(scip, &solv->incumbentassignment, solv->problem->nvars);
    SCIPfreeBlockMemoryArray(scip, &solv->goodvarssetidx, solv->problem->nvars);
@@ -1966,15 +1979,21 @@ SCIP_RETCODE fjCheckTermination(
       {
          SCIP_Real relimp = SCIPisInfinity(scip, solver->bestobj)
             ? 1.0 : (solver->bestobj - objective) / MAX(1.0, REALABS(objective));
+         SCIP_Real subrelimp = SCIPisInfinity(scip, solver->lastsubmittedobj)
+            ? 1.0 : (solver->lastsubmittedobj - objective) / MAX(1.0, REALABS(objective));
          SCIP_Bool firstfeas = SCIPisInfinity(scip, solver->bestobj);
          SCIP_Bool submitnow;
+         SCIP_Bool shouldsubmit;
 
          stored = FALSE;
          submitnow = (heurtiming == SCIP_HEURTIMING_BEFOREPRESOL)
             || (SCIPgetNSols(scip) == 0)
             || SCIPisLE(scip, objective, SCIPgetCutoffbound(scip));
+         shouldsubmit = submitnow && (firstfeas || problem->feasibility || subrelimp >= 1e-2
+            || SCIPisLE(scip, objective, problem->locallowerbound)
+            || (heurdata->maxsols >= 0 && solver->nsols + 1 >= heurdata->maxsols));
 
-         if( submitnow )
+         if( shouldsubmit )
          {
             SCIP_CALL( checkIncumbentSol(scip, heur, heurtiming, solver->incumbentassignment, &stored) );
             if( stored )
@@ -1983,16 +2002,21 @@ SCIP_RETCODE fjCheckTermination(
                   solver->effort = 0;
                ++solver->nsols;
                solver->bestobj = objective;
+               solver->lastsubmittedobj = objective;
+               solver->hasunsubmitted = FALSE;
+               BMScopyMemoryArray(solver->bestassignment, solver->incumbentassignment, problem->nvars);
                if( heurdata->verbosity >= 1 )
                   SCIPinfoMessage(scip, NULL, "Feasibility jump: accepted objective %g\n", objective);
             }
          }
          else
          {
-            /* SCIP already has a better incumbent; record local progress so FJ keeps improving toward cutoff */
+            /* defer tiny incremental submissions until >=1% improvement or end of run */
             if( firstfeas || relimp > 1e-4 )
                solver->effort = 0;
             solver->bestobj = objective;
+            BMScopyMemoryArray(solver->bestassignment, solver->incumbentassignment, problem->nvars);
+            solver->hasunsubmitted = TRUE;
          }
 
          if( (heurdata->maxsols >= 0 && solver->nsols >= heurdata->maxsols)
@@ -2069,13 +2093,20 @@ SCIP_RETCODE runFeasjump(
    heurdata->maxtotaleffort = heurdata->maxtotaleffortfac >= 0
          ? heurdata->maxtotaleffortfac * (SCIP_Longint)problem->nnonzeros : (SCIP_Longint)-1;
 
-   /* cap pre-presolve work so huge unpresolved instances never spend excessive time before presolving */
+   /* cap pre- and post-presolve work so huge/dense instances never spend excessive time */
    if( heurtiming == SCIP_HEURTIMING_BEFOREPRESOL )
    {
       if( heurdata->maxtotaleffort < 0 || heurdata->maxtotaleffort > BEFOREPRESOL_MAXEFFORT )
          heurdata->maxtotaleffort = BEFOREPRESOL_MAXEFFORT;
       if( heurdata->maxeffort < 0 || heurdata->maxeffort > BEFOREPRESOL_MAXEFFORT / 4 )
          heurdata->maxeffort = BEFOREPRESOL_MAXEFFORT / 4;
+   }
+   else
+   {
+      if( heurdata->maxtotaleffort > POSTPRESOL_MAXEFFORT )
+         heurdata->maxtotaleffort = POSTPRESOL_MAXEFFORT;
+      if( heurdata->maxeffort > POSTPRESOL_MAXEFFORT / 4 )
+         heurdata->maxeffort = POSTPRESOL_MAXEFFORT / 4;
    }
 
    SCIP_CALL( fjSolverCreate(scip, &solver, problem) );
@@ -2125,6 +2156,17 @@ SCIP_RETCODE runFeasjump(
    if( !terminate && solver->nunsat == 0 )
    {
       SCIP_CALL( fjCheckTermination(scip, solver, heurdata, heur, heurtiming, &terminate) );
+   }
+
+   /* flush best cached feasible solution if it was deferred by submission throttling */
+   if( solver->hasunsubmitted && solver->bestassignment != NULL )
+   {
+      SCIP_Bool stored = FALSE;
+
+      SCIP_CALL( checkIncumbentSol(scip, heur, heurtiming, solver->bestassignment, &stored) );
+      if( stored )
+         ++solver->nsols;
+      solver->hasunsubmitted = FALSE;
    }
 
    /* report found solution */
