@@ -3123,3 +3123,127 @@ SCIP_RETCODE SCIPconflictAnalyzeLP(
 
    return SCIP_OKAY;
 }
+
+/** extracts a bound-exceeding dual proof from an already-solved OBJLIMIT LP without performing LP-resolving
+ *  conflict-graph analysis
+ */
+SCIP_RETCODE SCIPconflictAnalyzeLPDualProof(
+   SCIP_CONFLICT*        conflict,           /**< conflict analysis data */
+   SCIP_CONFLICTSTORE*   conflictstore,      /**< conflict store */
+   BMS_BLKMEM*           blkmem,             /**< block memory of transformed problem */
+   SCIP_SET*             set,                /**< global SCIP settings */
+   SCIP_STAT*            stat,               /**< problem statistics */
+   SCIP_PROB*            transprob,          /**< transformed problem */
+   SCIP_PROB*            origprob,           /**< original problem */
+   SCIP_TREE*            tree,               /**< branch and bound tree */
+   SCIP_REOPT*           reopt,              /**< reoptimization data structure */
+   SCIP_LP*              lp,                 /**< LP data */
+   SCIP_BRANCHCAND*      branchcand,         /**< branching candidate storage */
+   SCIP_EVENTQUEUE*      eventqueue,         /**< event queue */
+   SCIP_EVENTFILTER*     eventfilter,        /**< global event filter */
+   SCIP_CLIQUETABLE*     cliquetable,        /**< clique table data structure */
+   SCIP_Bool*            success             /**< pointer to store whether a dual proof was created, or NULL */
+   )
+{
+   SCIP_LPI* lpi;
+   SCIP_VAR** vars;
+   SCIP_Real* curvarlbs;
+   SCIP_Real* curvarubs;
+   SCIP_AGGRROW* farkasrow;
+   SCIP_Real farkasactivity;
+   SCIP_Real objval;
+   SCIP_Longint oldnsuccess;
+   SCIP_Bool valid;
+   SCIP_Bool globalinfeasible;
+   SCIP_Bool dualproofsuccess;
+   int validdepth;
+   int nvars;
+   int v;
+
+   assert(conflict != NULL);
+   assert(set != NULL);
+   assert(lp != NULL);
+   assert(!SCIPlpDivingObjChanged(lp));
+   assert(!SCIPlpDiving(lp));
+   assert(SCIPprobAllColsInLP(transprob, set, lp));
+
+   if( success != NULL )
+      *success = FALSE;
+
+   if( !set->conf_enable || (set->conf_useboundlp != 'b' && set->conf_useboundlp != 'd') )
+      return SCIP_OKAY;
+
+   if( set->nconflicthdlrs == 0 )
+      return SCIP_OKAY;
+
+   lpi = SCIPlpGetLPI(lp);
+   if( !SCIPlpiWasSolved(lpi) || SCIPlpiIsPrimalInfeasible(lpi) )
+      return SCIP_OKAY;
+
+   if( !(SCIPlpiIsDualFeasible(lpi) || SCIPlpiIsObjlimExc(lpi)) )
+      return SCIP_OKAY;
+
+   SCIP_CALL( SCIPlpiGetObjval(lpi, &objval) );
+   if( objval < lp->lpiobjlim )
+      return SCIP_OKAY;
+
+   SCIPclockStart(conflict->boundlpanalyzetime, set);
+   conflict->nboundlpcalls++;
+
+   conflict->conflictset->conflicttype = SCIP_CONFTYPE_BNDEXCEEDING;
+   conflict->conflictset->usescutoffbound = TRUE;
+
+   oldnsuccess = conflict->ndualproofsbndsuccess + conflict->ndualproofsinfsuccess;
+
+   nvars = transprob->nvars;
+   vars = transprob->vars;
+
+   SCIP_CALL( SCIPsetAllocBufferArray(set, &curvarlbs, nvars) );
+   SCIP_CALL( SCIPsetAllocBufferArray(set, &curvarubs, nvars) );
+
+   for( v = 0; v < nvars; ++v )
+   {
+      curvarlbs[v] = SCIPvarGetLbLP(vars[v], set);
+      curvarubs[v] = SCIPvarGetUbLP(vars[v], set);
+      assert(SCIPsetIsEQ(set, curvarlbs[v], SCIPvarGetLbLocal(vars[v])));
+      assert(SCIPsetIsEQ(set, curvarubs[v], SCIPvarGetUbLocal(vars[v])));
+   }
+
+   valid = TRUE;
+   validdepth = 0;
+   farkasactivity = 0.0;
+   SCIP_CALL( SCIPaggrRowCreate(set->scip, &farkasrow) );
+
+   SCIP_CALL( SCIPgetDualProof(set, transprob, lp, lpi, tree, farkasrow, &farkasactivity, &validdepth,
+         curvarlbs, curvarubs, &valid) );
+
+   if( valid && validdepth < SCIPtreeGetCurrentDepth(tree) )
+   {
+      globalinfeasible = FALSE;
+      dualproofsuccess = FALSE;
+      SCIP_CALL( SCIPconflictAnalyzeDualProof(conflict, set, stat, eventfilter, blkmem, origprob, transprob, tree, reopt,
+            lp, farkasrow, validdepth, curvarlbs, curvarubs, TRUE, &globalinfeasible, &dualproofsuccess) );
+   }
+
+   SCIPaggrRowFree(set->scip, &farkasrow);
+
+   if( SCIPproofsetGetNVars(conflict->proofset) > 0 || conflict->nproofsets > 0 )
+   {
+      SCIP_CALL( SCIPconflictFlushProofset(conflict, conflictstore, blkmem, set, stat, transprob, origprob, tree, reopt, lp,
+            branchcand, eventqueue, eventfilter, cliquetable) );
+   }
+
+   SCIPsetFreeBufferArray(set, &curvarubs);
+   SCIPsetFreeBufferArray(set, &curvarlbs);
+
+   if( conflict->ndualproofsbndsuccess + conflict->ndualproofsinfsuccess > oldnsuccess )
+   {
+      conflict->nboundlpsuccess++;
+      if( success != NULL )
+         *success = TRUE;
+   }
+
+   SCIPclockStop(conflict->boundlpanalyzetime, set);
+
+   return SCIP_OKAY;
+}
