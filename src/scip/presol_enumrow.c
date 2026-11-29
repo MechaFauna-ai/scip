@@ -693,7 +693,7 @@ SCIP_DECL_PRESOLEXEC(presolExecEnumrow)
       }
 
       /* 2. add whole-row clique if all feasible solutions have <= 1 active (or >= k-1 active) binary */
-      if( k >= 2 && (maxactive <= 1 || minactive >= k - 1) )
+      if( k >= 2 && (maxactive <= 1 || minactive >= k - 1) && SCIPgetNCliques(scip) < 50000 )
       {
          SCIP_Bool clqvals[ENUMROW_MAXROWSIZE];
          SCIP_Bool clqval = (maxactive <= 1) ? TRUE : FALSE;
@@ -799,7 +799,7 @@ SCIP_DECL_PRESOLEXEC(presolExecEnumrow)
                      break;
                }
             }
-            else if( !seen00 || !seen01 || !seen10 || !seen11 )
+            else if( (!seen00 || !seen01 || !seen10 || !seen11) && SCIPgetNCliques(scip) < 50000 )
             {
                SCIP_VAR* pairvars[2];
                SCIP_Bool pairvals[2];
