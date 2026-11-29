@@ -95,6 +95,7 @@ struct SCIP_SepaData
    int                   maxzeroextensions;  /**< maximal number of zero-valued variables extending the clique (-1: no limit) */
    SCIP_Real             cliquetablemem;     /**< maximal memory size of dense clique table (in kb) */
    SCIP_Real             cliquedensity;      /**< minimal density of cliques to use a dense clique table */
+   SCIP_Real             totallpsearchtime;  /**< cumulative time spent in completed LP tcliqueMaxClique searches */
    int                   ncuts;              /**< number of cuts found */
    int                   ntotallpcalls;      /**< number of LP clique searches performed in current solve */
    int                   ntotallpcuts;       /**< total clique cuts found on LP solutions in current solve */
@@ -1115,11 +1116,26 @@ SCIP_RETCODE separateCuts(
    {
       int backoff = 0;
 
+      /* back off heavily once completed LP clique searches are slow with low cut yield per second */
+      if( sepadata->ntotallpcalls >= 2 )
+      {
+         if( sepadata->totallpsearchtime >= 10.0
+            && (SCIP_Real)sepadata->ntotallpcuts < 5.0 * sepadata->totallpsearchtime )
+         {
+            backoff = 1024;
+         }
+         else if( sepadata->totallpsearchtime >= 3.0
+            && (SCIP_Real)sepadata->ntotallpcuts < 10.0 * sepadata->totallpsearchtime )
+         {
+            backoff = 32;
+         }
+      }
+
       if( sepadata->ntotallpcalls >= 10
          && (SCIP_Longint)sepadata->ntotallpcuts < 2LL * (SCIP_Longint)sepadata->ntotallpcalls
          && (tcliquegraph->cliquetable == NULL || tcliquegraph->nnodes > 15000) )
       {
-         backoff = 32;
+         backoff = MAX(backoff, 32);
       }
 
       if( sepadata->nconsecfails >= 3 )
@@ -1168,10 +1184,21 @@ SCIP_RETCODE separateCuts(
 
    /* finds maximum weight clique in tclique */
    SCIP_CALL( SCIPallocBufferArray(scip, &cliquenodes, tcliquegraph->nnodes) );
-   tcliqueMaxClique(tcliqueGetnnodesClique, tcliqueGetweightsClique, tcliqueIsedgeClique, tcliqueSelectadjnodesClique,
-      tcliquegraph, tcliqueNewsolClique, (TCLIQUE_DATA*)sepadata,
-      cliquenodes, &ncliquenodes, &cliqueweight, (int)sepadata->scaleval-1, (int)sepadata->scaleval+1,
-      maxtreenodes, sepadata->backtrackfreq, maxzeroextensions, -1, NULL, &tcliquestatus);
+   {
+      SCIP_Real searchstart = (sol == NULL ? SCIPsepaGetTime(sepa) : 0.0);
+
+      tcliqueMaxClique(tcliqueGetnnodesClique, tcliqueGetweightsClique, tcliqueIsedgeClique, tcliqueSelectadjnodesClique,
+         tcliquegraph, tcliqueNewsolClique, (TCLIQUE_DATA*)sepadata,
+         cliquenodes, &ncliquenodes, &cliqueweight, (int)sepadata->scaleval-1, (int)sepadata->scaleval+1,
+         maxtreenodes, sepadata->backtrackfreq, maxzeroextensions, -1, NULL, &tcliquestatus);
+
+      if( sol == NULL )
+      {
+         SCIP_Real searchdelta = SCIPsepaGetTime(sepa) - searchstart;
+         if( searchdelta > 0.0 )
+            sepadata->totallpsearchtime += searchdelta;
+      }
+   }
 
    /* in case an internal error occurred during the maximal clique computation, evaluate that one */
    SCIP_CALL( sepadata->retcode );
@@ -1273,6 +1300,7 @@ SCIP_DECL_SEPAEXITSOL(sepaExitsolClique)
    }
    assert(sepadata->tcliquegraph == NULL);
    sepadata->tcliquegraphloaded = FALSE;
+   sepadata->totallpsearchtime = 0.0;
    sepadata->ntotallpcalls = 0;
    sepadata->ntotallpcuts = 0;
    sepadata->nconsecfails = 0;
@@ -1344,6 +1372,7 @@ SCIP_RETCODE SCIPincludeSepaClique(
    sepadata->varsolvals = NULL;
    sepadata->ncalls = 0;
    sepadata->ncuts = 0;
+   sepadata->totallpsearchtime = 0.0;
    sepadata->ntotallpcalls = 0;
    sepadata->ntotallpcuts = 0;
    sepadata->nconsecfails = 0;
