@@ -3670,8 +3670,14 @@ SCIP_RETCODE cutpoolSeparate(
    SCIP_Bool*            cutoff              /**< pointer to store if a cutoff was detected */
    )
 {
-   if( (set->sepa_poolfreq == 0 && actdepth == 0)
-      || (set->sepa_poolfreq > 0 && actdepth % set->sepa_poolfreq == 0) )
+   int effpoolfreq;
+
+   effpoolfreq = set->sepa_poolfreq;
+   if( effpoolfreq > 1 && !root && SCIPlpGetNRows(lp) <= 300 && SCIPlpGetNCols(lp) <= 300 )
+      effpoolfreq = 1;
+
+   if( (effpoolfreq == 0 && actdepth == 0)
+      || (effpoolfreq > 0 && actdepth % effpoolfreq == 0) )
    {
       SCIP_RESULT result;
 
@@ -3691,6 +3697,29 @@ SCIP_RETCODE cutpoolSeparate(
 
    return SCIP_OKAY;
 }
+
+/** check if a restart can be performed */
+#ifndef NDEBUG
+static
+SCIP_Bool restartAllowed(
+   SCIP_SET*             set,                /**< global SCIP settings */
+   SCIP_STAT*            stat                /**< dynamic problem statistics */
+   )
+{
+   assert(set != NULL);
+   assert(stat != NULL);
+
+   /**@todo implement restarts during exact solving mode by transferring rational data correctly */
+   /**@todo enable certification for restarts */
+   return set->nactivepricers == 0 && !set->reopt_enable
+      && ( set->presol_maxrestarts == -1 || stat->nruns <= set->presol_maxrestarts )
+      && !(set->exact_enable);
+}
+#else
+#define restartAllowed(set,stat)             ((set)->nactivepricers == 0 && !set->reopt_enable \
+                                                && ((set)->presol_maxrestarts == -1 || (stat)->nruns <= (set)->presol_maxrestarts) \
+                                                && (!set->exact_enable))
+#endif
 
 /** solve the current LP of a node with a price-and-cut loop */
 static
@@ -3733,6 +3762,7 @@ SCIP_RETCODE priceAndCutLoop(
    SCIP_Real glblowerbound;
    SCIP_Real bounddist;
    SCIP_Real stalllpobjval;
+   SCIP_Longint rootsepaiters;
    SCIP_Bool separate;
    SCIP_Bool mustprice;
    SCIP_Bool mustsepa;
@@ -3804,6 +3834,7 @@ SCIP_RETCODE priceAndCutLoop(
    SCIP_CALL( updatePrimalRay(blkmem, set, stat, transprob, primal, tree, lp, *lperror) );
 
    /* price-and-cut loop */
+   rootsepaiters = 0;
    npricedcolvars = transprob->ncolvars;
    mustprice = TRUE;
    mustsepa = separate;
@@ -3963,7 +3994,11 @@ SCIP_RETCODE priceAndCutLoop(
          && nsepastallrounds < maxsepastallrounds
          && ( SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_OPTIMAL || SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_UNBOUNDEDRAY )
          && SCIPsetIsLT(set, SCIPnodeGetLowerbound(focusnode), primal->cutoffbound)
-         && ( !root || !SCIPsolveIsStopped(set, stat, FALSE) );
+         && ( !root || !SCIPsolveIsStopped(set, stat, FALSE) )
+         && !( root && restartAllowed(set, stat)
+            && (stat->userrestart
+               || (stat->nrootintfixingsrun > MAX(set->presol_immrestartfac, 0.10) * (transprob->nvars - transprob->ncontvars)
+                  && (stat->nruns == 1 || transprob->nvars <= (1.0 - set->presol_restartminred) * stat->prevrunnvars))) );
 
       /* separation (needs not to be done completely, because we just want to increase the lower bound) */
       if( mustsepa )
@@ -4132,6 +4167,9 @@ SCIP_RETCODE priceAndCutLoop(
                if( !(*cutoff) )
                {
                   SCIP_Real lpobjval;
+                  SCIP_Longint roundstartiters;
+
+                  roundstartiters = stat->nlpiterations;
 
                   /* solve LP (with dual simplex) */
                   SCIPsetDebugMsg(set, "separation: solve LP\n");
@@ -4146,6 +4184,12 @@ SCIP_RETCODE priceAndCutLoop(
                   if( !(*lperror) )
                   {
                      SCIP_Bool stalling;
+                     SCIP_Longint rounditers = stat->nlpiterations - roundstartiters;
+                     SCIP_Bool heavyrootround;
+
+                     rootsepaiters += rounditers;
+                     heavyrootround = root && set->sepa_maxstallroundsroot >= 0
+                        && rounditers >= 5000LL && rootsepaiters >= 30000LL;
 
                      /* propagation might have changed the best bound of loose variables, thereby changing the loose objective value
                       * which is added to the LP value; because of the loose status, the LP might not be reoptimized, but the lower
@@ -4164,6 +4208,13 @@ SCIP_RETCODE priceAndCutLoop(
                         if( root && SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_OPTIMAL )
                            SCIPprobUpdateBestRootSol(transprob, set, stat, lp);
                      }
+
+                     /* on expensive root separation rounds, tighten effective stall limit to avoid burning
+                      * excessive simplex iterations for negligible dual bound progress, while leaving at
+                      * least one final stall round so delayed separators still get their last-round call
+                      */
+                     if( heavyrootround && maxsepastallrounds > 3 && nsepastallrounds < maxsepastallrounds - 2 )
+                        maxsepastallrounds = MAX(3, nsepastallrounds + 2);
 
                      /* check if we are stalling
                       * If we have an LP solution, then we are stalling if
@@ -4186,8 +4237,10 @@ SCIP_RETCODE priceAndCutLoop(
                            stalllpobjval, lpobjval, objreldiff);
 
                         stalling = (stalllpsolstat == SCIP_LPSOLSTAT_OPTIMAL &&
-                            objreldiff <= 1e-04 &&
-                            nfracs >= (0.9 - 0.1 * nsepastallrounds) * stallnfracs);
+                            ((objreldiff <= 1e-04 &&
+                               (heavyrootround || nfracs >= (0.9 - 0.1 * nsepastallrounds) * stallnfracs))
+                            || (root && set->sepa_maxstallroundsroot >= 0
+                               && rootsepaiters >= 150000LL && stat->nseparounds >= 20 && objreldiff <= 1e-02)));
 
                         stalllpobjval = lpobjval;
                         stallnfracs = nfracs;
@@ -4557,6 +4610,18 @@ SCIP_RETCODE solveNodeLP(
             cutoff) );
    }
    assert(SCIPsepastoreGetNCuts(sepastore) == 0);
+
+   /* if the initial node LP exceeded the objective limit, SCIPnodeUpdateLowerboundLP() already cut off the focus node
+    * so applyBounding() below will set *cutoff = TRUE and skip priceAndCutLoop(); extract a dual proof directly from
+    * the already-solved OBJLIMIT LP (zero LP re-solves)
+    */
+   if( !initiallpsolved && !(*cutoff) && !(*lperror) && SCIPtreeGetCurrentDepth(tree) > 0
+      && lp->flushed && lp->solved && SCIPlpIsRelax(lp) && SCIPprobAllColsInLP(transprob, set, lp)
+      && SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_OBJLIMIT )
+   {
+      SCIP_CALL( SCIPconflictAnalyzeLPDualProof(conflict, conflictstore, blkmem, set, stat, transprob, origprob, tree,
+            reopt, lp, branchcand, eventqueue, eventfilter, cliquetable, NULL) );
+   }
 
    /* check for infeasible node by bounding */
    SCIP_CALL( applyBounding(blkmem, set, stat, transprob, origprob, primal, tree, reopt, lp, branchcand, eventqueue, eventfilter, conflict, cliquetable, cutoff) );
@@ -5501,29 +5566,6 @@ SCIP_RETCODE propAndSolve(
 
    return SCIP_OKAY;
 }
-
-/** check if a restart can be performed */
-#ifndef NDEBUG
-static
-SCIP_Bool restartAllowed(
-   SCIP_SET*             set,                /**< global SCIP settings */
-   SCIP_STAT*            stat                /**< dynamic problem statistics */
-   )
-{
-   assert(set != NULL);
-   assert(stat != NULL);
-
-   /**@todo implement restarts during exact solving mode by transferring rational data correctly */
-   /**@todo enable certification for restarts */
-   return set->nactivepricers == 0 && !set->reopt_enable
-      && ( set->presol_maxrestarts == -1 || stat->nruns <= set->presol_maxrestarts )
-      && !(set->exact_enable);
-}
-#else
-#define restartAllowed(set,stat)             ((set)->nactivepricers == 0 && !set->reopt_enable \
-                                                && ((set)->presol_maxrestarts == -1 || (stat)->nruns <= (set)->presol_maxrestarts)) \
-                                                && (!set->exact_enable)
-#endif
 
 /** solves the focus node */
 static

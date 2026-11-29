@@ -2426,6 +2426,21 @@ SCIP_Bool isRestartApplicable(
    if( eventhdlrdata->restartlimit != -1 && eventhdlrdata->nrestartsperformed >= eventhdlrdata->restartlimit )
       return FALSE;
 
+   /* avoid discarding a nearly-closed or substantially explored tree via estimation restarts */
+   if( getRestartPolicy(eventhdlrdata) == RESTARTPOLICY_ESTIMATION )
+   {
+      if( eventhdlrdata->treeisbinary && eventhdlrdata->treedata->weight >= 0.25 )
+         return FALSE;
+
+      if( SCIPgetNSols(scip) > 0 )
+      {
+         SCIP_Real gap = SCIPgetGap(scip);
+
+         if( gap <= 0.02 || (eventhdlrdata->nrestartsperformed >= 2 && gap <= 0.10) )
+            return FALSE;
+      }
+   }
+
    /* check if number of nodes exceeds the minimum number of nodes */
    if( eventhdlrdata->countonlyleaves )
       nnodes = eventhdlrdata->treedata->nleaves;

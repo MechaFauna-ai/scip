@@ -3546,72 +3546,84 @@ SCIP_RETCODE SCIPlpiGetBase(
 
    assert( lpi->spx->preStrongbranchingBasisFreed() );
 
-   if( rstat != NULL )
+   if( rstat != NULL || cstat != NULL )
    {
-      for( i = 0; i < lpi->spx->numRowsReal(); ++i )
+      struct BasisBufGuard
       {
-         switch( lpi->spx->basisRowStatus(i) )
+         SPxSCIP* spx;
+         ~BasisBufGuard() { spx->freePreStrongbranchingBasis(); }
+      } guard{lpi->spx};
+      const int nrows = lpi->spx->numRowsReal();
+      const int ncols = lpi->spx->numColsReal();
+      DataArray<SPxSolver::VarStatus>& _rowstat = lpi->spx->rowStat();
+      DataArray<SPxSolver::VarStatus>& _colstat = lpi->spx->colStat();
+
+      SOPLEX_TRY( lpi->messagehdlr, _rowstat.reSize(nrows) );
+      SOPLEX_TRY( lpi->messagehdlr, _colstat.reSize(ncols) );
+      SOPLEX_TRY( lpi->messagehdlr, lpi->spx->getBasis(_rowstat.get_ptr(), _colstat.get_ptr()) );
+
+      if( rstat != NULL )
+      {
+         for( i = 0; i < nrows; ++i )
          {
-         case SPxSolver::BASIC:
-            rstat[i] = SCIP_BASESTAT_BASIC; /*lint !e641*/
-            break;
-         case SPxSolver::FIXED:
-         case SPxSolver::ON_LOWER:
-            rstat[i] = SCIP_BASESTAT_LOWER; /*lint !e641*/
-            break;
-         case SPxSolver::ON_UPPER:
-            rstat[i] = SCIP_BASESTAT_UPPER; /*lint !e641*/
-            break;
-         case SPxSolver::ZERO:
-            SCIPerrorMessage("slack variable has basis status ZERO (should not occur)\n");
-            return SCIP_LPERROR;
-         case SPxSolver::UNDEFINED:
-         default:
-            SCIPerrorMessage("invalid basis status\n");
-            SCIPABORT();
-            return SCIP_INVALIDDATA; /*lint !e527*/
+            switch( _rowstat[i] )
+            {
+            case SPxSolver::BASIC:
+               rstat[i] = SCIP_BASESTAT_BASIC; /*lint !e641*/
+               break;
+            case SPxSolver::FIXED:
+            case SPxSolver::ON_LOWER:
+               rstat[i] = SCIP_BASESTAT_LOWER; /*lint !e641*/
+               break;
+            case SPxSolver::ON_UPPER:
+               rstat[i] = SCIP_BASESTAT_UPPER; /*lint !e641*/
+               break;
+            case SPxSolver::ZERO:
+               SCIPerrorMessage("slack variable has basis status ZERO (should not occur)\n");
+               return SCIP_LPERROR;
+            case SPxSolver::UNDEFINED:
+            default:
+               SCIPerrorMessage("invalid basis status\n");
+               SCIPABORT();
+               return SCIP_INVALIDDATA; /*lint !e527*/
+            }
          }
       }
-   }
 
-   if( cstat != NULL )
-   {
-      for( i = 0; i < lpi->spx->numColsReal(); ++i )
+      if( cstat != NULL )
       {
-//         SCIP_Real val = 0.0;
-         switch( lpi->spx->basisColStatus(i) )
+         for( i = 0; i < ncols; ++i )
          {
-         case SPxSolver::BASIC:
-            cstat[i] = SCIP_BASESTAT_BASIC; /*lint !e641*/
-            break;
-         case SPxSolver::FIXED:
-         /* Get reduced cost estimation. If the estimation is not correct this should not hurt:
-         * If the basis is loaded into SoPlex again, the status is converted to FIXED again; in
-         * this case there is no problem at all. If the basis is saved and/or used in some other
-         * solver, it usually is very cheap to perform the pivots necessary to get an optimal
-         * basis.
-         * @todo implement getRedCostEst()
-         * */
-//          SCIP_CALL( getRedCostEst(lpi->spx, i, &val) );
-//            if( val < 0.0 )  /* reduced costs < 0 => UPPER  else => LOWER */
-//               cstat[i] = SCIP_BASESTAT_UPPER; /*lint !e641*/
-//            else
-            cstat[i] = SCIP_BASESTAT_LOWER; /*lint !e641*/
-            break;
-         case SPxSolver::ON_LOWER:
-            cstat[i] = SCIP_BASESTAT_LOWER; /*lint !e641*/
-            break;
-         case SPxSolver::ON_UPPER:
-            cstat[i] = SCIP_BASESTAT_UPPER; /*lint !e641*/
-            break;
-         case SPxSolver::ZERO:
-            cstat[i] = SCIP_BASESTAT_ZERO; /*lint !e641*/
-            break;
-         case SPxSolver::UNDEFINED:
-         default:
-            SCIPerrorMessage("invalid basis status\n");
-            SCIPABORT();
-            return SCIP_INVALIDDATA; /*lint !e527*/
+            switch( _colstat[i] )
+            {
+            case SPxSolver::BASIC:
+               cstat[i] = SCIP_BASESTAT_BASIC; /*lint !e641*/
+               break;
+            case SPxSolver::FIXED:
+            /* Get reduced cost estimation. If the estimation is not correct this should not hurt:
+            * If the basis is loaded into SoPlex again, the status is converted to FIXED again; in
+            * this case there is no problem at all. If the basis is saved and/or used in some other
+            * solver, it usually is very cheap to perform the pivots necessary to get an optimal
+            * basis.
+            * @todo implement getRedCostEst()
+            * */
+               cstat[i] = SCIP_BASESTAT_LOWER; /*lint !e641*/
+               break;
+            case SPxSolver::ON_LOWER:
+               cstat[i] = SCIP_BASESTAT_LOWER; /*lint !e641*/
+               break;
+            case SPxSolver::ON_UPPER:
+               cstat[i] = SCIP_BASESTAT_UPPER; /*lint !e641*/
+               break;
+            case SPxSolver::ZERO:
+               cstat[i] = SCIP_BASESTAT_ZERO; /*lint !e641*/
+               break;
+            case SPxSolver::UNDEFINED:
+            default:
+               SCIPerrorMessage("invalid basis status\n");
+               SCIPABORT();
+               return SCIP_INVALIDDATA; /*lint !e527*/
+            }
          }
       }
    }

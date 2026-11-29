@@ -155,6 +155,8 @@ struct SCIP_SepaData
    SCIP_Bool             sepcmir;            /**< whether cMIR cuts should be separated in the current call */
    SCIP_Bool             aggrintvars;        /**< should general integer variables without binary variable bounds be aggregated out? */
    int                   vartypeusevbds;     /**< variable types for which variable bound substitution is allowed in cMIR */
+   int                   treezerocalls;      /**< consecutive non-root LP calls without cuts */
+   int                   treeskipcnt;        /**< remaining non-root LP calls to skip during backoff */
    SCIP_SEPA*            cmir;               /**< separator for adding cmir cuts */
    SCIP_SEPA*            flowcover;          /**< separator for adding flowcover cuts */
    SCIP_SEPA*            knapsackcover;      /**< separator for adding knapsack cover cuts */
@@ -1258,6 +1260,7 @@ SCIP_RETCODE separateCuts(
    SCIP_Real maxslack;
    SCIP_Bool cutoff = FALSE;
    SCIP_Bool wastried;
+   SCIP_Bool hitmaxfails = FALSE;
    int nvars;
    int nintvars;
    int ncontvars;
@@ -1569,6 +1572,7 @@ SCIP_RETCODE separateCuts(
          nfails++;
          if( nfails >= maxfails )
          {
+            hitmaxfails = TRUE;
             break;
          }
       }
@@ -1577,6 +1581,95 @@ SCIP_RETCODE separateCuts(
          nfails = 0;
       }
    }
+
+   /* if the primary root loop broke due to its consecutive-fail budget before reaching untried mixed
+    * integer-continuous rows (e.g., mixed load rows ranked behind many pure-binary rows because of
+    * large continuous coefficients), give up to 25 highest-scoring untried mixed rows a chance
+    */
+   if( depth == 0 && ncontvars > 0 && hitmaxfails && r + 1 < nnonzrows
+      && ntries < maxtries && ncuts < maxsepacuts && !cutoff && !SCIPisStopped(scip) )
+   {
+      enum { MAX_MIXED_RESERVE = 25 };
+      int topmixedrows[MAX_MIXED_RESERVE];
+      SCIP_Real topmixedscores[MAX_MIXED_RESERVE];
+      int nmixed = 0;
+      int k;
+
+      for( k = r + 1; k < nnonzrows; ++k )
+      {
+         int rowidx = roworder[k];
+         SCIP_ROW* row = rows[rowidx];
+         SCIP_COL** cols = SCIProwGetCols(row);
+         SCIP_Real* vals = SCIProwGetVals(row);
+         int nlpnonz = SCIProwGetNLPNonz(row);
+         SCIP_Real fracsum = 0.0;
+         SCIP_Real intnorm2 = 0.0;
+         SCIP_Bool hasint = FALSE;
+         SCIP_Bool hascont = FALSE;
+         int c;
+
+         for( c = 0; c < nlpnonz; ++c )
+         {
+            SCIP_VAR* var = SCIPcolGetVar(cols[c]);
+
+            fracsum += REALABS(vals[c] * fractionalities[SCIPvarGetProbindex(var)]);
+            if( SCIPvarIsIntegral(var) )
+            {
+               hasint = TRUE;
+               intnorm2 += vals[c] * vals[c];
+            }
+            else
+            {
+               hascont = TRUE;
+            }
+         }
+
+         if( hasint && hascont && fracsum > 0.0 && isfinite(intnorm2) && intnorm2 > 0.0 )
+         {
+            SCIP_Real score = fracsum / MAX(sqrt(intnorm2), 0.1);
+            int pos;
+
+            if( nmixed < MAX_MIXED_RESERVE )
+            {
+               pos = nmixed++;
+            }
+            else if( score > topmixedscores[MAX_MIXED_RESERVE - 1] )
+            {
+               pos = MAX_MIXED_RESERVE - 1;
+            }
+            else
+               continue;
+
+            while( pos > 0 && score > topmixedscores[pos - 1] )
+            {
+               topmixedscores[pos] = topmixedscores[pos - 1];
+               topmixedrows[pos] = topmixedrows[pos - 1];
+               --pos;
+            }
+            topmixedscores[pos] = score;
+            topmixedrows[pos] = rowidx;
+         }
+      }
+
+      for( k = 0; k < nmixed && ntries < maxtries && ncuts < maxsepacuts && !SCIPisStopped(scip); ++k )
+      {
+         SCIP_CALL( aggregation(scip, &aggrdata, sepa, sol, allowlocal, rowlhsscores, rowrhsscores,
+               topmixedrows[k], maxaggrs, &wastried, &cutoff, cutresult, FALSE, &ncuts) );
+
+         if( sepadata->trynegscaling && !cutoff )
+         {
+            SCIP_CALL( aggregation(scip, &aggrdata, sepa, sol, allowlocal, rowlhsscores, rowrhsscores,
+                  topmixedrows[k], maxaggrs, &wastried, &cutoff, cutresult, TRUE, &ncuts) );
+         }
+
+         if( cutoff )
+            break;
+
+         if( wastried )
+            ++ntries;
+      }
+   }
+
  TERMINATE:
    /* free data structure */
    destroyAggregationData(scip, &aggrdata);
@@ -1633,10 +1726,27 @@ SCIP_DECL_SEPAFREE(sepaFreeAggregation)
    return SCIP_OKAY;
 }
 
+/** solving process initialization method of separator (called when branch and bound process is about to begin) */
+static
+SCIP_DECL_SEPAINITSOL(sepaInitsolAggregation)
+{  /*lint --e{715}*/
+   SCIP_SEPADATA* sepadata;
+
+   sepadata = SCIPsepaGetData(sepa);
+   assert(sepadata != NULL);
+
+   sepadata->treezerocalls = 0;
+   sepadata->treeskipcnt = 0;
+
+   return SCIP_OKAY;
+}
+
 /** LP solution separation method of separator */
 static
 SCIP_DECL_SEPAEXECLP(sepaExeclpAggregation)
 {  /*lint --e{715}*/
+   SCIP_SEPADATA* sepadata;
+
    assert( result != NULL );
 
    *result = SCIP_DIDNOTRUN;
@@ -1653,7 +1763,36 @@ SCIP_DECL_SEPAEXECLP(sepaExeclpAggregation)
    if( SCIPgetNLPBranchCands(scip) == 0 )
       return SCIP_OKAY;
 
+   sepadata = SCIPsepaGetData(sepa);
+   assert(sepadata != NULL);
+
+   /* exponential backoff on unproductive non-root tree calls */
+   if( depth > 0 && sepadata->treeskipcnt > 0 )
+   {
+      --sepadata->treeskipcnt;
+      return SCIP_OKAY;
+   }
+
    SCIP_CALL( separateCuts(scip, sepa, NULL, allowlocal, depth, result) );
+
+   if( depth > 0 )
+   {
+      if( *result == SCIP_SEPARATED || *result == SCIP_CUTOFF )
+      {
+         sepadata->treezerocalls = 0;
+         sepadata->treeskipcnt = 0;
+      }
+      else if( *result == SCIP_DIDNOTFIND )
+      {
+         if( sepadata->treezerocalls < INT_MAX )
+            ++sepadata->treezerocalls;
+         if( sepadata->treezerocalls >= 16 )
+         {
+            int shift = MIN(6, (sepadata->treezerocalls - 16) / 4);
+            sepadata->treeskipcnt = 1 << shift;
+         }
+      }
+   }
 
    return SCIP_OKAY;
 }
@@ -1707,6 +1846,8 @@ SCIP_RETCODE SCIPincludeSepaAggregation(
 
    /* create cmir separator data */
    SCIP_CALL( SCIPallocBlockMemory(scip, &sepadata) );
+   sepadata->treezerocalls = 0;
+   sepadata->treeskipcnt = 0;
 
    /* include dummy separators */
    SCIP_CALL( SCIPincludeSepaBasic(scip, &sepadata->flowcover, "flowcover", "separator for flowcover cuts", -100000, SEPA_FREQ, 0.0,
@@ -1735,6 +1876,7 @@ SCIP_RETCODE SCIPincludeSepaAggregation(
    /* set non-NULL pointers to callback methods */
    SCIP_CALL( SCIPsetSepaCopy(scip, sepa, sepaCopyAggregation) );
    SCIP_CALL( SCIPsetSepaFree(scip, sepa, sepaFreeAggregation) );
+   SCIP_CALL( SCIPsetSepaInitsol(scip, sepa, sepaInitsolAggregation) );
 
    /* mark main separator as a parent */
    SCIPsetSepaIsParentsepa(scip, sepa);

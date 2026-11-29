@@ -402,6 +402,7 @@ add_library(objects_base OBJECT
    scip/heur_reoptsols.c
    scip/heur_repair.c
    scip/heur_randrounding.c
+   scip/heur_redcostlns.c
    scip/heur_rens.c
    scip/heur_rins.c
    scip/heur_rootsoldiving.c
@@ -444,6 +445,7 @@ add_library(objects_base OBJECT
    scip/nodesel_uct.c
    scip/presol_milp.cpp
    scip/presol_boundshift.c
+   scip/presol_cliquelift.c
    scip/presol_convertinttobin.c
    scip/presol_domcol.c
    scip/presol_dualagg.c
@@ -517,6 +519,7 @@ add_library(objects_base OBJECT
    scip/sepa_mixing.c
    scip/sepa_modk.c
    scip/sepa_oddcycle.c
+   scip/sepa_path.c
    scip/sepa_rapidlearning.c
    scip/sepa_rlt.c
    scip/sepa_zerohalf.c
@@ -968,6 +971,7 @@ foreach(header_file
       scip/heur_proximity.h
       scip/heur_pscostdiving.h
       scip/heur_randrounding.h
+      scip/heur_redcostlns.h
       scip/heur_rens.h
       scip/heur_reoptsols.h
       scip/heur_repair.h
@@ -1033,6 +1037,7 @@ foreach(header_file
       scip/nodesel_uct.h
       scip/paramset.h
       scip/presol_boundshift.h
+      scip/presol_cliquelift.h
       scip/presol_milp.h
       scip/presol_convertinttobin.h
       scip/presol_domcol.h
@@ -1230,6 +1235,7 @@ foreach(header_file
       scip/sepa_mixing.h
       scip/sepa_modk.h
       scip/sepa_oddcycle.h
+      scip/sepa_path.h
       scip/sepa_rapidlearning.h
       scip/sepa_rlt.h
       scip/sepastore.h

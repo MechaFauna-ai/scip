@@ -58,6 +58,7 @@
 #include "scip/scip_solve.h"
 #include "scip/scip_solvingstats.h"
 #include "scip/scip_timing.h"
+#include "scip/scip_tree.h"
 #include "scip/scip_var.h"
 
 
@@ -69,7 +70,7 @@
 #define HEUR_FREQ             0
 #define HEUR_FREQOFS          0
 #define HEUR_MAXDEPTH         -1
-#define HEUR_TIMING           SCIP_HEURTIMING_AFTERLPNODE
+#define HEUR_TIMING           (SCIP_HEURTIMING_DURINGLPLOOP | SCIP_HEURTIMING_AFTERLPNODE)
 #define HEUR_USESSUBSCIP      TRUE      /**< does the heuristic use a secondary SCIP instance? */
 
 /* default values for RENS-specific plugins */
@@ -119,6 +120,7 @@ struct SCIP_HeurData
    SCIP_Real             minimprove;         /**< factor by which RENS should at least improve the incumbent          */
    SCIP_Real             nodesquot;          /**< subproblem nodes in relation to nodes of the original problem       */
    SCIP_Real             nodelimit;          /**< the nodelimit employed in the current sub-SCIP, for the event handler*/
+   SCIP_Longint          lpiterlimit;        /**< LP iteration limit employed in the current sub-SCIP, for the event handler */
    SCIP_Real             lplimfac;           /**< factor by which the limit on the number of LP depends on the node limit */
    char                  startsol;           /**< solution used for fixing values ('l'p relaxation, 'n'lp relaxation) */
    SCIP_Bool             binarybounds;       /**< should general integers get binary bounds [floor(.),ceil(.)] ?      */
@@ -132,6 +134,7 @@ struct SCIP_HeurData
                                               * including techniques that merely work on the dual bound, e.g., cuts?
                                               * This is only implemented for testing and not recommended to be used! */
    int                   bestsollimit;       /**< limit on number of improving incumbent solutions in sub-CIP            */
+   int                   lastlooprun;        /**< run number of last DURINGLPLOOP execution (-1 if none)                 */
    SCIP_Bool             useuct;             /**< should uct node selection be used at the beginning of the search?  */
 };
 
@@ -323,7 +326,7 @@ SCIP_DECL_EVENTEXEC(eventExecRens)
    assert(eventhdlr != NULL);
    assert(eventdata != NULL);
    assert(event != NULL);
-   assert(SCIPeventGetType(event) & SCIP_EVENTTYPE_LPSOLVED);
+   assert(SCIPeventGetType(event) & (SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_NODESOLVED));
 
    SCIP_STRINGEQ( SCIPeventhdlrGetName(eventhdlr), EVENTHDLR_NAME, SCIP_INVALIDCALL );
 
@@ -331,9 +334,11 @@ SCIP_DECL_EVENTEXEC(eventExecRens)
    assert(heurdata != NULL);
 
    /* interrupt solution process of sub-SCIP */
-   if( SCIPgetNLPs(scip) > heurdata->lplimfac * heurdata->nodelimit )
+   if( SCIPgetNLPs(scip) > heurdata->lplimfac * heurdata->nodelimit
+      || SCIPgetNLPIterations(scip) >= heurdata->lpiterlimit )
    {
-      SCIPdebugMsg(scip, "interrupt after %" SCIP_LONGINT_FORMAT " LPs\n",SCIPgetNLPs(scip));
+      SCIPdebugMsg(scip, "interrupt after %" SCIP_LONGINT_FORMAT " LPs (%" SCIP_LONGINT_FORMAT " LP iters)\n",
+         SCIPgetNLPs(scip), SCIPgetNLPIterations(scip));
       SCIP_CALL( SCIPinterruptSolve(scip) );
    }
 
@@ -431,6 +436,26 @@ SCIP_RETCODE setupAndSolveSubscip(
    /* set limits for the subproblem */
    SCIP_CALL( SCIPcopyLimits(scip, subscip) );
    heurdata->nodelimit = maxnodes;
+   {
+      SCIP_Longint runiters = (maxnodes >= SCIP_LONGINT_MAX / 100LL)
+         ? SCIP_LONGINT_MAX : MAX(40000LL, 100LL * maxnodes);
+      SCIP_Longint curiterlim;
+      SCIP_Longint currootiterlim;
+
+      heurdata->lpiterlimit = runiters;
+      if( !SCIPisParamFixed(subscip, "lp/iterlim") )
+      {
+         SCIP_CALL( SCIPgetLongintParam(subscip, "lp/iterlim", &curiterlim) );
+         if( curiterlim < 0 || curiterlim > runiters )
+            SCIP_CALL( SCIPsetLongintParam(subscip, "lp/iterlim", runiters) );
+      }
+      if( !SCIPisParamFixed(subscip, "lp/rootiterlim") )
+      {
+         SCIP_CALL( SCIPgetLongintParam(subscip, "lp/rootiterlim", &currootiterlim) );
+         if( currootiterlim < 0 || currootiterlim > runiters )
+            SCIP_CALL( SCIPsetLongintParam(subscip, "lp/rootiterlim", runiters) );
+      }
+   }
    SCIP_CALL( SCIPsetLongintParam(subscip, "limits/stallnodes", nstallnodes) );
    SCIP_CALL( SCIPsetLongintParam(subscip, "limits/nodes", maxnodes) );
    SCIP_CALL( SCIPsetIntParam(subscip, "limits/bestsol", heurdata->bestsollimit) );
@@ -535,17 +560,17 @@ SCIP_RETCODE setupAndSolveSubscip(
       SCIP_SOL** subsols;
       int nsubsols;
 
-      /* catch LP events of sub-SCIP */
+      /* catch LP and node events of sub-SCIP */
       assert(eventhdlr != NULL);
       SCIP_CALL( SCIPtransformProb(subscip) );
-      SCIP_CALL( SCIPcatchEvent(subscip, SCIP_EVENTTYPE_LPSOLVED, eventhdlr, (SCIP_EVENTDATA*) heurdata, NULL) );
+      SCIP_CALL( SCIPcatchEvent(subscip, SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_NODESOLVED, eventhdlr, (SCIP_EVENTDATA*) heurdata, NULL) );
 
       /* solve the subproblem */
       SCIPdebugMsg(scip, "solving subproblem: nstallnodes=%" SCIP_LONGINT_FORMAT ", maxnodes=%" SCIP_LONGINT_FORMAT "\n", nstallnodes, maxnodes);
       retcode = SCIPsolve(subscip);
 
-      /* drop LP events of sub-SCIP */
-      SCIP_CALL( SCIPdropEvent(subscip, SCIP_EVENTTYPE_LPSOLVED, eventhdlr, (SCIP_EVENTDATA*) heurdata, -1) );
+      /* drop LP and node events of sub-SCIP */
+      SCIP_CALL( SCIPdropEvent(subscip, SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_NODESOLVED, eventhdlr, (SCIP_EVENTDATA*) heurdata, -1) );
 
       /* errors in solving the subproblem should not kill the overall solving process;
        * hence, the return code is caught and a warning is printed, only in debug mode, SCIP will stop.
@@ -739,6 +764,7 @@ SCIP_DECL_HEURINIT(heurInitRens)
 
    /* initialize data */
    heurdata->usednodes = 0;
+   heurdata->lastlooprun = -1;
 
    return SCIP_OKAY;
 }
@@ -765,6 +791,22 @@ SCIP_DECL_HEUREXEC(heurExecRens)
    /* get heuristic data */
    heurdata = SCIPheurGetData(heur);
    assert( heurdata != NULL );
+
+   /* during the initial root LP loop, attempt at most once on heavy roots when gap is still large
+    * so RENS does not wait behind a long root separation loop before finding a strong incumbent
+    */
+   if( heurtiming == SCIP_HEURTIMING_DURINGLPLOOP )
+   {
+      if( SCIPgetDepth(scip) != 0 || SCIPgetNRuns(scip) != 1 || SCIPgetSubscipDepth(scip) > 0
+         || heurdata->lastlooprun == SCIPgetNRuns(scip)
+         || SCIPgetNSepaRounds(scip) < 2
+         || SCIPgetNLPIterations(scip) < 5000
+         || (SCIPgetNSols(scip) > 0 && SCIPgetGap(scip) <= 0.05) )
+      {
+         *result = SCIP_DIDNOTRUN;
+         return SCIP_OKAY;
+      }
+   }
 
    /* only call heuristic, if an optimal LP solution is at hand */
    if( heurdata->startsol == 'l' && SCIPgetLPSolstat(scip) != SCIP_LPSOLSTAT_OPTIMAL )
@@ -805,6 +847,9 @@ SCIP_DECL_HEUREXEC(heurExecRens)
 
    if( SCIPisStopped(scip) && !heurdata->extratime )
       return SCIP_OKAY;
+
+   if( heurtiming == SCIP_HEURTIMING_DURINGLPLOOP )
+      heurdata->lastlooprun = SCIPgetNRuns(scip);
 
    SCIP_CALL( SCIPapplyRens(scip, heur, result, heurdata->minfixingrate, heurdata->minimprove,
          heurdata->maxnodes, nstallnodes, heurdata->startsol, heurdata->binarybounds, heurdata->uselprows) );

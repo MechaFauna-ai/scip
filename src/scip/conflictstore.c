@@ -48,7 +48,9 @@
 
 
 #define CONFLICTSTORE_DUALRAYSIZE  100 /* default size of conflict store */
-#define CONFLICTSTORE_DUALSOLSIZE   75 /* default size of conflict store */
+#define CONFLICTSTORE_DUALSOLSIZE 1000 /* default size of bound-exceeding dual proof store */
+#define CONFLICTSTORE_DUALSOLMIN    75 /* minimum bound-exceeding dual proofs kept regardless of nnz budget */
+#define CONFLICTSTORE_DUALSOLMAXNNZ 50000 /* soft nonzero budget above CONFLICTSTORE_DUALSOLMIN */
 #define CONFLICTSTORE_MINSIZE     2000 /* default minimal size of a dynamic conflict store */
 #define CONFLICTSTORE_MAXSIZE    60000 /* maximal size of a dynamic conflict store (multiplied by 3) */
 #define CONFLICTSTORE_SIZE       10000 /* default size of conflict store */
@@ -1111,43 +1113,66 @@ SCIP_RETCODE SCIPconflictstoreAddDualsolcons(
       SCIP_ALLOC( BMSallocBlockMemoryArray(blkmem, &conflictstore->dsolrelaxonly, CONFLICTSTORE_DUALSOLSIZE) );
    }
 
-   /* the store is full, we proceed as follows
-    *
-    * 1. check whether some constraints are marked as deleted and remove those
-    * 2. if no constraint is marked as deleted: remove the oldest
+   /* the store is full or exceeds the problem-scaled soft nonzero budget above CONFLICTSTORE_DUALSOLMIN:
+    * 1. remove all constraints already marked as deleted
+    * 2. if still over capacity/budget, remove the oldest active entry in O(n) without sorting
     */
-   if( conflictstore->ndualsolconfs == CONFLICTSTORE_DUALSOLSIZE )
    {
-      int ndeleted = 0;
+      SCIP_Longint softmaxnnz = CONFLICTSTORE_DUALSOLMAXNNZ;
 
-      /* remove all as deleted marked dual bound exceeding proofs */
-      SCIP_CALL( cleanDeletedAndCheckedDualsolCons(conflictstore, set, stat, blkmem, reopt, &ndeleted) );
-
-      /* if we could not remove a dual proof that is already marked as deleted we need to remove the oldest active one */
-      if( ndeleted == 0 )
+      if( transprob != NULL )
       {
-         SCIP_Bool local = SCIPconsIsLocal(dualproof);
-         int pos = 0;
+         SCIP_Longint scalednnz = 3LL * (SCIP_Longint)SCIPprobGetNVars(transprob);
+         if( scalednnz < softmaxnnz )
+            softmaxnnz = scalednnz;
+      }
 
-         /* sort dual rays */
-         SCIPsortPtrRealRealBoolBool((void**)conflictstore->dualsolconfs, conflictstore->dualprimalbnds,
-               conflictstore->scalefactors, conflictstore->updateside, conflictstore->dsolrelaxonly,
-               compareConss, conflictstore->ndualsolconfs);
-         assert(SCIPsetIsGE(set, SCIPconsGetAge(conflictstore->dualsolconfs[0]),
-               SCIPconsGetAge(conflictstore->dualsolconfs[conflictstore->ndualsolconfs-1])));
+      if( conflictstore->ndualsolconfs == CONFLICTSTORE_DUALSOLSIZE
+         || (conflictstore->ndualsolconfs >= CONFLICTSTORE_DUALSOLMIN
+            && conflictstore->nnzdualsols >= softmaxnnz) )
+      {
+         int ndeleted = 0;
 
-         while( pos < conflictstore->ndualsolconfs-1 && local != SCIPconsIsLocal(conflictstore->dualsolconfs[pos]) )
-            pos++;
+         /* remove all as deleted marked dual bound exceeding proofs */
+         SCIP_CALL( cleanDeletedAndCheckedDualsolCons(conflictstore, set, stat, blkmem, reopt, &ndeleted) );
 
-         /* we don't want to keep the dual proof */
-         if( pos >= conflictstore->ndualsolconfs )
+         /* if still at hard capacity or over soft nonzero budget, evict the oldest active dual proof */
+         if( conflictstore->ndualsolconfs == CONFLICTSTORE_DUALSOLSIZE
+            || (ndeleted == 0 && conflictstore->ndualsolconfs >= CONFLICTSTORE_DUALSOLMIN
+               && conflictstore->nnzdualsols >= softmaxnnz) )
          {
-            SCIP_CALL( SCIPconsDelete(dualproof, blkmem, set, stat, transprob, reopt) );
-            SCIP_CALL( removeExactConflictFromCertificateHashmap(set, dualproof) );
-            return SCIP_OKAY;
-         }
+            SCIP_Bool local = SCIPconsIsLocal(dualproof);
+            int bestmatch = -1;
+            int bestany = -1;
+            SCIP_Real bestmatchage = -1.0;
+            SCIP_Real bestanyage = -1.0;
+            int i;
 
-         SCIP_CALL( delPosDualsol(conflictstore, set, stat, transprob, blkmem, reopt, pos, TRUE) );
+            for( i = 0; i < conflictstore->ndualsolconfs; ++i )
+            {
+               SCIP_Real age = SCIPconsGetAge(conflictstore->dualsolconfs[i]);
+
+               if( age > bestanyage )
+               {
+                  bestanyage = age;
+                  bestany = i;
+               }
+               if( SCIPconsIsLocal(conflictstore->dualsolconfs[i]) == local && age > bestmatchage )
+               {
+                  bestmatchage = age;
+                  bestmatch = i;
+               }
+            }
+
+            if( bestmatch >= 0 )
+            {
+               SCIP_CALL( delPosDualsol(conflictstore, set, stat, transprob, blkmem, reopt, bestmatch, TRUE) );
+            }
+            else if( bestany >= 0 )
+            {
+               SCIP_CALL( delPosDualsol(conflictstore, set, stat, transprob, blkmem, reopt, bestany, TRUE) );
+            }
+         }
       }
    }
 

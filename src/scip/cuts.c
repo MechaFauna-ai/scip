@@ -4737,6 +4737,30 @@ SCIP_RETCODE findMIRBestLb(
          /* the current solution does not change while scanning the variable bounds */
          lpsol = sol == NULL && SCIPtreeHasCurrentNodeLP(scip->tree);
 
+         /* O(1) fast path: if all columns are in the LP (no loose vars whose local bounds can change without
+          * incrementing stat->lpcount) and the cached LP-closest active VLB is legal for this section, it is optimal
+          */
+         if( lpsol && nvlbs > 1 && SCIPgetNLPCols(scip) == SCIPgetNVars(scip) )
+         {
+            SCIP_Real candvlb;
+            int candidx;
+
+            SCIPvarGetClosestVlb(var, NULL, scip->set, scip->stat, &candvlb, &candidx);
+            if( candidx < 0 )
+            {
+               /* no active VLB exists */
+               nvlbs = 0;
+            }
+            else if( SCIPvarIsActive(vlbvars[candidx]) && SCIPvarGetProbindex(vlbvars[candidx]) < sectionstart
+               && (usevbds == 2 || SCIPvarIsBinary(vlbvars[candidx]))
+               && (!intsection || (SCIPisIntegral(scip, vlbcoefs[candidx]) && SCIPisIntegral(scip, vlbconsts[candidx]))) )
+            {
+               bestvlb = candvlb;
+               bestvlbtype = candidx;
+               nvlbs = 0;
+            }
+         }
+
          /* search best VLB */
          for( i = 0; i < nvlbs; i++ )
          {
@@ -4839,6 +4863,30 @@ SCIP_RETCODE findMIRBestUb(
 
          /* the current solution does not change while scanning the variable bounds */
          lpsol = sol == NULL && SCIPtreeHasCurrentNodeLP(scip->tree);
+
+         /* O(1) fast path: if all columns are in the LP (no loose vars) and the cached LP-closest active VUB is legal
+          * for this section, it is optimal over the legal subset
+          */
+         if( lpsol && nvubs > 1 && SCIPgetNLPCols(scip) == SCIPgetNVars(scip) )
+         {
+            SCIP_Real candvub;
+            int candidx;
+
+            SCIPvarGetClosestVub(var, NULL, scip->set, scip->stat, &candvub, &candidx);
+            if( candidx < 0 )
+            {
+               /* no active VUB exists */
+               nvubs = 0;
+            }
+            else if( SCIPvarIsActive(vubvars[candidx]) && SCIPvarGetProbindex(vubvars[candidx]) < sectionstart
+               && (usevbds == 2 || SCIPvarIsBinary(vubvars[candidx]))
+               && (!intsection || (SCIPisIntegral(scip, vubcoefs[candidx]) && SCIPisIntegral(scip, vubconsts[candidx]))) )
+            {
+               bestvub = candvub;
+               bestvubtype = candidx;
+               nvubs = 0;
+            }
+         }
 
          /* search best VUB */
          for( i = 0; i < nvubs; i++ )
@@ -9340,6 +9388,40 @@ SCIP_RETCODE getClosestVlb(
       /* the current solution does not change while scanning the variable bounds */
       lpsol = sol == NULL && SCIPtreeHasCurrentNodeLP(scip->tree);
 
+      /* O(1) fast path: if all columns are in the LP and the cached LP-closest active VLB meets all SNF criteria, it is optimal */
+      if( lpsol && nvlbs > 1 && SCIPgetNLPCols(scip) == SCIPgetNVars(scip) )
+      {
+         SCIP_Real candvlb;
+         int candidx;
+
+         SCIPvarGetClosestVlb(var, NULL, scip->set, scip->stat, &candvlb, &candidx);
+         if( candidx < 0 )
+            return SCIP_OKAY;
+         if( candvlb > *closestvlb && bestsub <= vlbconsts[candidx] && REALABS(vlbcoefs[candidx]) <= MAXABSVBCOEF )
+         {
+            int probidxbinvar = SCIPvarGetProbindex(vlbvars[candidx]);
+            if( (unsigned int)probidxbinvar < (unsigned int)nbinvars && binvarused[probidxbinvar] != 1 )
+            {
+               SCIP_Real QUAD(tmp);
+               SCIP_Real rowcoefbinvar;
+               SCIP_Real rowcoefsign = COPYSIGN(1.0, rowcoef);
+               SCIP_Real val2;
+               SCIP_Real val1;
+
+               QUAD_ARRAY_LOAD(tmp, rowcoefs, probidxbinvar);
+               rowcoefbinvar = QUAD_TO_DBL(tmp);
+               val2 = rowcoefsign * ((rowcoef * vlbcoefs[candidx]) + rowcoefbinvar);
+               val1 = rowcoefsign * ((rowcoef * (bestsub - vlbconsts[candidx])) + rowcoefbinvar);
+               if( val2 <= 0.0 && !SCIPisInfinity(scip, -val2) && val1 <= 0.0 )
+               {
+                  *closestvlb = candvlb;
+                  *closestvlbidx = candidx;
+                  return SCIP_OKAY;
+               }
+            }
+         }
+      }
+
       for( i = 0; i < nvlbs; i++ )
       {
          SCIP_Real rowcoefbinvar;
@@ -9474,6 +9556,40 @@ SCIP_RETCODE getClosestVub(
 
       /* the current solution does not change while scanning the variable bounds */
       lpsol = sol == NULL && SCIPtreeHasCurrentNodeLP(scip->tree);
+
+      /* O(1) fast path: if all columns are in the LP and the cached LP-closest active VUB meets all SNF criteria, it is optimal */
+      if( lpsol && nvubs > 1 && SCIPgetNLPCols(scip) == SCIPgetNVars(scip) )
+      {
+         SCIP_Real candvub;
+         int candidx;
+
+         SCIPvarGetClosestVub(var, NULL, scip->set, scip->stat, &candvub, &candidx);
+         if( candidx < 0 )
+            return SCIP_OKAY;
+         if( candvub < *closestvub && bestslb >= vubconsts[candidx] && REALABS(vubcoefs[candidx]) <= MAXABSVBCOEF )
+         {
+            int probidxbinvar = SCIPvarGetProbindex(vubvars[candidx]);
+            if( (unsigned int)probidxbinvar < (unsigned int)nbinvars && binvarused[probidxbinvar] != 1 )
+            {
+               SCIP_Real QUAD(tmp);
+               SCIP_Real rowcoefbinvar;
+               SCIP_Real rowcoefsign = COPYSIGN(1.0, rowcoef);
+               SCIP_Real val2;
+               SCIP_Real val1;
+
+               QUAD_ARRAY_LOAD(tmp, rowcoefs, probidxbinvar);
+               rowcoefbinvar = QUAD_TO_DBL(tmp);
+               val2 = rowcoefsign * ((rowcoef * vubcoefs[candidx]) + rowcoefbinvar);
+               val1 = rowcoefsign * ((rowcoef * (bestslb - vubconsts[candidx])) + rowcoefbinvar);
+               if( val2 >= 0.0 && !SCIPisInfinity(scip, val2) && val1 >= 0.0 )
+               {
+                  *closestvub = candvub;
+                  *closestvubidx = candidx;
+                  return SCIP_OKAY;
+               }
+            }
+         }
+      }
 
       for( i = 0; i < nvubs; i++ )
       {
@@ -12393,6 +12509,727 @@ SCIP_Real evaluateLiftingFunctionKnapsack(
    return cutcoef;
 }
 
+#define MICOVER_MAXNNZ     256   /**< maximal number of integer variables in mixed-integer cover cut */
+#define MICOVER_MAXRANGE  1000.0 /**< maximal domain range (ub - lb) for general integers in mixed-integer cover cut */
+
+/** evaluates the superadditive cover lifting function phi_l(a) for a < 0 (Gu, Nemhauser, Savelsbergh 1999) */
+static
+SCIP_Real evalMicoverPhi(
+   SCIP_Real             val,                /**< negative weight -a_j < 0 */
+   SCIP_Real             al,                 /**< weight of base cover element l */
+   SCIP_Real             r,                  /**< remainder r in [0, al) */
+   SCIP_Longint          kmin                /**< lower bound floor(eta - ul - 0.5) <= -1 */
+   )
+{
+   SCIP_Longint k;
+
+   assert(val < 0.0);
+   assert(al > 0.0);
+   assert(kmin <= -1);
+
+   if( val <= (SCIP_Real)kmin * al )
+      return (SCIP_Real)kmin * (al - r);
+
+   k = (SCIP_Longint)floor(val / al);
+   if( k > -1 )
+      k = -1;
+
+   for( ; k >= kmin; --k )
+   {
+      if( val >= (SCIP_Real)k * al + r )
+         return val - (SCIP_Real)(k + 1) * r;
+      if( val >= (SCIP_Real)k * al )
+         return (SCIP_Real)k * (al - r);
+   }
+
+   return (SCIP_Real)kmin * (al - r);
+}
+
+/** evaluates the superadditive non-cover lifting function gamma_l(z) for z > 0 (Gu, Nemhauser, Savelsbergh 1999) */
+static
+SCIP_Bool evalMicoverGamma(
+   SCIP_Real             z,                  /**< positive weight a_j > 0 */
+   SCIP_Real             al,                 /**< weight of base cover element l */
+   SCIP_Real             r,                  /**< remainder r in [0, al) */
+   SCIP_Real             ul_eta1,            /**< ul - eta + 1 >= 1 */
+   SCIP_Real             thresh,             /**< (ul - eta + 1) * al */
+   SCIP_Longint          kmax,               /**< floor(ul - eta + 0.5) >= 0 */
+   int                   cplussize,          /**< size of C^+ */
+   const SCIP_Real*      cplusa,             /**< weights of C^+ in descending order */
+   const SCIP_Real*      cplusu,             /**< prefix sums of upper bounds of C^+ */
+   const SCIP_Real*      cplusm,             /**< prefix sums of a_i * u_i of C^+ */
+   const int*            cplusub,            /**< integer upper bounds of C^+ elements */
+   SCIP_Real*            result              /**< pointer to store gamma_l(z) */
+   )
+{
+   SCIP_Real diff;
+   SCIP_Longint p;
+   int i;
+   int h;
+   int step;
+
+   assert(z > 0.0);
+   assert(al > 0.0);
+   assert(result != NULL);
+
+   for( i = 0; i < cplussize; ++i )
+   {
+      int upperi = cplusub[i];
+
+      for( h = 0; h <= upperi; ++h )
+      {
+         SCIP_Real mih = cplusm[i] + (SCIP_Real)h * cplusa[i];
+         SCIP_Real uih = cplusu[i] + (SCIP_Real)h;
+         SCIP_Real md = mih + cplusa[i] - thresh;
+
+         if( z <= md )
+         {
+            *result = uih * ul_eta1 * (al - r);
+            return TRUE;
+         }
+
+         if( z <= md + (SCIP_Real)(kmax + 1) * al )
+         {
+            SCIP_Longint k = (SCIP_Longint)floor((z - md) / al) - 1;
+            if( k < 0 )
+               k = 0;
+
+            for( ; k <= kmax; ++k )
+            {
+               if( z <= md + (SCIP_Real)k * al + r )
+               {
+                  *result = (uih * ul_eta1 + (SCIP_Real)k) * (al - r);
+                  return TRUE;
+               }
+               if( z <= md + (SCIP_Real)(k + 1) * al )
+               {
+                  *result = uih * ul_eta1 * (al - r) + z - mih - cplusa[i] + thresh - (SCIP_Real)(k + 1) * r;
+                  return TRUE;
+               }
+            }
+         }
+      }
+   }
+
+   diff = z - cplusm[cplussize];
+   if( diff < 0.0 )
+      diff = 0.0;
+   if( diff > 1e12 * al )
+      return FALSE;
+
+   p = (SCIP_Longint)floor(diff / al) - 1;
+   if( p < 0 )
+      p = 0;
+
+   for( step = 0; step < 16; ++step, ++p )
+   {
+      if( z <= cplusm[cplussize] + (SCIP_Real)p * al + r )
+      {
+         *result = (cplusu[cplussize] * ul_eta1 + (SCIP_Real)p) * (al - r);
+         return TRUE;
+      }
+      if( z <= cplusm[cplussize] + (SCIP_Real)(p + 1) * al )
+      {
+         *result = cplusu[cplussize] * ul_eta1 * (al - r) + z - cplusm[cplussize] - (SCIP_Real)(p + 1) * r;
+         return TRUE;
+      }
+   }
+
+   return FALSE;
+}
+
+/** attempts to generate a lifted mixed-integer knapsack cover inequality for an aggregated row containing bounded
+ *  general integer variables (Gu, Nemhauser, Savelsbergh 1999)
+ */
+static
+SCIP_RETCODE calcMixedIntKnapsackCover(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_SOL*             sol,                /**< the solution that should be separated, or NULL for LP solution */
+   SCIP_Bool             allowlocal,         /**< should local information allowed to be used, resulting in a local cut? */
+   SCIP_AGGRROW*         aggrrow,            /**< the aggregation row to compute mixed-integer cover cut for */
+   SCIP_Real*            cutcoefs,           /**< array to store the non-zero coefficients in the cut */
+   SCIP_Real*            cutrhs,             /**< pointer to store the right hand side of the cut */
+   int*                  cutinds,            /**< array to store variable problem indices of non-zeros in the cut */
+   int*                  cutnnz,             /**< pointer to store number of non-zeros in the cut */
+   SCIP_Real*            cutefficacy,        /**< pointer to store efficacy of best cut so far */
+   int*                  cutrank,            /**< pointer to return rank of generated cut */
+   SCIP_Bool*            cutislocal,         /**< pointer to store whether generated cut is only valid locally */
+   SCIP_Bool*            success             /**< pointer to store whether a strictly better valid cut was found */
+   )
+{
+   SCIP_VAR** vars;
+   int* tmpinds;
+   SCIP_Real* tmpcoefs;
+   SCIP_Real QUAD(rhs);
+   SCIP_Real vals[MICOVER_MAXNNZ];
+   SCIP_Real upper[MICOVER_MAXNNZ];
+   SCIP_Real zsol[MICOVER_MAXNNZ];
+   SCIP_Real offset[MICOVER_MAXNNZ];
+   int varsign[MICOVER_MAXNNZ];
+   int cover[MICOVER_MAXNNZ];
+   SCIP_Bool coverflag[MICOVER_MAXNNZ];
+   SCIP_Real cplusa[MICOVER_MAXNNZ];
+   SCIP_Real cplusu[MICOVER_MAXNNZ + 1];
+   SCIP_Real cplusm[MICOVER_MAXNNZ + 1];
+   int cplusub[MICOVER_MAXNNZ];
+   SCIP_Real sortkeys[MICOVER_MAXNNZ];
+   SCIP_Real feastol;
+   SCIP_Real coverweight;
+   SCIP_Real lambda;
+   SCIP_Real minlambda;
+   SCIP_Real al;
+   SCIP_Real ul;
+   SCIP_Real mlu;
+   SCIP_Real mu;
+   SCIP_Real mudival;
+   SCIP_Real eta;
+   SCIP_Real r;
+   SCIP_Real ul_eta1;
+   SCIP_Real thresh;
+   SCIP_Real bestlval;
+   SCIP_Bool bestlatup;
+   SCIP_Bool local;
+   SCIP_Bool hasgenint;
+   SCIP_Bool postsuccess;
+   SCIP_Longint kmin;
+   SCIP_Longint kmax;
+   int nvars;
+   int nnz;
+   int csize;
+   int atupend;
+   int maxcsize;
+   int lpos;
+   int bestend;
+   int cplussize;
+   int totalupper;
+   int k;
+   int i;
+
+   assert(scip != NULL);
+   assert(aggrrow != NULL);
+   assert(cutcoefs != NULL);
+   assert(cutrhs != NULL);
+   assert(cutinds != NULL);
+   assert(cutnnz != NULL);
+   assert(cutefficacy != NULL);
+   assert(cutislocal != NULL);
+   assert(success != NULL);
+
+   *success = FALSE;
+
+   if( aggrrow->nnz < 2 || aggrrow->nnz > MICOVER_MAXNNZ )
+      return SCIP_OKAY;
+
+   vars = SCIPgetVars(scip);
+
+   /* quick check: only run if aggrrow actually contains at least one non-binary integral variable */
+   hasgenint = FALSE;
+   for( k = 0; k < aggrrow->nnz; ++k )
+   {
+      SCIP_VAR* var = vars[aggrrow->inds[k]];
+
+      if( SCIPvarIsIntegral(var) && !SCIPvarIsBinary(var) )
+      {
+         hasgenint = TRUE;
+         break;
+      }
+   }
+   if( !hasgenint )
+      return SCIP_OKAY;
+
+   nvars = SCIPgetNVars(scip);
+   feastol = SCIPfeastol(scip);
+   local = aggrrow->local;
+   nnz = aggrrow->nnz;
+   QUAD_ASSIGN_Q(rhs, aggrrow->rhs);
+
+   SCIP_CALL( SCIPallocBufferArray(scip, &tmpinds, nvars) );
+   SCIP_CALL( SCIPallocCleanBufferArray(scip, &tmpcoefs, QUAD_ARRAY_SIZE(nvars)) );
+
+   BMScopyMemoryArray(tmpinds, aggrrow->inds, nnz);
+   for( k = 0; k < nnz; ++k )
+   {
+      SCIP_Real QUAD(coef);
+      int j = tmpinds[k];
+
+      QUAD_ARRAY_LOAD(coef, aggrrow->vals, j);
+      QUAD_HI(coef) = NONZERO(QUAD_HI(coef));
+      QUAD_ARRAY_STORE(tmpcoefs, j, coef);
+   }
+
+   /* Pass 1: relax out all continuous (non-integral) variables via simple or variable bounds */
+   {
+      int continds[MICOVER_MAXNNZ];
+      int contsigns[MICOVER_MAXNNZ];
+      int contbtypes[MICOVER_MAXNNZ];
+      SCIP_Real contbds[MICOVER_MAXNNZ];
+      int ncont = 0;
+
+      for( k = 0; k < nnz; ++k )
+      {
+         int v = tmpinds[k];
+
+         if( !SCIPvarIsIntegral(vars[v]) )
+         {
+            SCIP_Real QUAD(coef);
+
+            QUAD_ARRAY_LOAD(coef, tmpcoefs, v);
+            if( QUAD_TO_DBL(coef) > 0.0 )
+            {
+               SCIP_CALL( findBestLb(scip, vars[v], sol, 1, allowlocal, &contbds[ncont], &contbtypes[ncont]) );
+               if( SCIPisInfinity(scip, -contbds[ncont]) )
+                  goto TERMINATE;
+               contsigns[ncont] = +1;
+            }
+            else if( QUAD_TO_DBL(coef) < 0.0 )
+            {
+               SCIP_CALL( findBestUb(scip, vars[v], sol, 1, allowlocal, &contbds[ncont], &contbtypes[ncont]) );
+               if( SCIPisInfinity(scip, contbds[ncont]) )
+                  goto TERMINATE;
+               contsigns[ncont] = -1;
+            }
+            else
+               continue;
+
+            continds[ncont] = v;
+            ++ncont;
+         }
+      }
+
+      for( k = 0; k < ncont; ++k )
+      {
+         SCIP_Real QUAD(zero);
+         int v = continds[k];
+
+         performBoundSubstitution(scip, tmpinds, tmpcoefs, QUAD(&rhs), &nnz, contsigns[k], contbtypes[k], contbds[k], v, &local);
+         QUAD_ASSIGN(zero, 0.0);
+         QUAD_ARRAY_STORE(tmpcoefs, v, zero);
+      }
+   }
+
+   /* Pass 2: compact remaining integral variables and transform to 0 <= z_k <= upper[k] with positive weights */
+   hasgenint = FALSE;
+   i = 0;
+   while( i < nnz )
+   {
+      SCIP_Real QUAD(coef);
+      SCIP_Real lb;
+      SCIP_Real ub;
+      SCIP_Real range;
+      SCIP_Real solval;
+      int v = tmpinds[i];
+
+      QUAD_ARRAY_LOAD(coef, tmpcoefs, v);
+
+      if( !SCIPvarIsIntegral(vars[v]) || QUAD_HI(coef) == 0.0 )
+      {
+         SCIP_Real QUAD(zero);
+
+         QUAD_ASSIGN(zero, 0.0);
+         QUAD_ARRAY_STORE(tmpcoefs, v, zero);
+         --nnz;
+         tmpinds[i] = tmpinds[nnz];
+         continue;
+      }
+
+      if( allowlocal )
+      {
+         lb = SCIPvarGetLbLocal(vars[v]);
+         ub = SCIPvarGetUbLocal(vars[v]);
+         if( !SCIPisEQ(scip, lb, SCIPvarGetLbGlobal(vars[v])) || !SCIPisEQ(scip, ub, SCIPvarGetUbGlobal(vars[v])) )
+            local = TRUE;
+      }
+      else
+      {
+         lb = SCIPvarGetLbGlobal(vars[v]);
+         ub = SCIPvarGetUbGlobal(vars[v]);
+      }
+
+      if( SCIPisInfinity(scip, -lb) || SCIPisInfinity(scip, ub) )
+         goto TERMINATE;
+
+      lb = SCIPceil(scip, lb);
+      ub = SCIPfloor(scip, ub);
+      range = ub - lb;
+      if( range < -0.5 )
+         goto TERMINATE;
+
+      if( EPSZ(QUAD_TO_DBL(coef), QUAD_EPSILON) )
+      {
+         SCIP_Real QUAD(prod);
+         SCIP_Real QUAD(zero);
+         SCIP_Real relaxbd = (QUAD_TO_DBL(coef) > 0.0) ? lb : ub;
+
+         SCIPquadprecProdQD(prod, coef, relaxbd);
+         SCIPquadprecSumQQ(rhs, rhs, -prod);
+         QUAD_ASSIGN(zero, 0.0);
+         QUAD_ARRAY_STORE(tmpcoefs, v, zero);
+         --nnz;
+         tmpinds[i] = tmpinds[nnz];
+         continue;
+      }
+
+      if( range < 0.5 )
+      {
+         SCIP_Real QUAD(prod);
+         SCIP_Real QUAD(zero);
+
+         SCIPquadprecProdQD(prod, coef, lb);
+         SCIPquadprecSumQQ(rhs, rhs, -prod);
+         QUAD_ASSIGN(zero, 0.0);
+         QUAD_ARRAY_STORE(tmpcoefs, v, zero);
+         --nnz;
+         tmpinds[i] = tmpinds[nnz];
+         continue;
+      }
+
+      if( range > MICOVER_MAXRANGE || i >= MICOVER_MAXNNZ )
+         goto TERMINATE;
+
+      if( range > 1.5 )
+         hasgenint = TRUE;
+
+      solval = SCIPgetSolVal(scip, sol, vars[v]);
+
+      if( QUAD_TO_DBL(coef) > 0.0 )
+      {
+         SCIP_Real QUAD(prod);
+
+         SCIPquadprecProdQD(prod, coef, lb);
+         SCIPquadprecSumQQ(rhs, rhs, -prod);
+         varsign[i] = +1;
+         offset[i] = lb;
+         upper[i] = range;
+         /* conservative downward rounding on positive knapsack weight so input knapsack is never strengthened */
+         vals[i] = QUAD_TO_DBL(coef) * (1.0 - 1e-12);
+         zsol[i] = MAX(0.0, MIN(range, solval - lb));
+      }
+      else
+      {
+         SCIP_Real QUAD(prod);
+
+         SCIPquadprecProdQD(prod, coef, ub);
+         SCIPquadprecSumQQ(rhs, rhs, -prod);
+         varsign[i] = -1;
+         offset[i] = ub;
+         upper[i] = range;
+         vals[i] = -QUAD_TO_DBL(coef) * (1.0 - 1e-12);
+         zsol[i] = MAX(0.0, MIN(range, ub - solval));
+      }
+
+      ++i;
+   }
+
+   /* slightly relax RHS upward to absorb quad-to-double rounding before cover lifting */
+   SCIPquadprecSumQD(rhs, rhs, 1e-12 * (1.0 + REALABS(QUAD_TO_DBL(rhs))));
+
+   if( nnz < 2 || !hasgenint || QUAD_TO_DBL(rhs) <= 10.0 * feastol )
+      goto TERMINATE;
+
+   /* Step 1: determine greedy cover C */
+   maxcsize = 0;
+   for( k = 0; k < nnz; ++k )
+   {
+      coverflag[k] = FALSE;
+      if( zsol[k] > feastol )
+         cover[maxcsize++] = k;
+   }
+   if( maxcsize == 0 )
+      goto TERMINATE;
+
+   /* partition variables at upper bound to front of cover */
+   atupend = 0;
+   coverweight = 0.0;
+   for( k = 0; k < maxcsize; ++k )
+   {
+      int idx = cover[k];
+
+      if( zsol[idx] >= upper[idx] - feastol )
+      {
+         cover[k] = cover[atupend];
+         cover[atupend] = idx;
+         ++atupend;
+         coverweight += vals[idx] * upper[idx];
+      }
+   }
+
+   /* sort remaining candidates: binaries before general integers, then by descending zsol * val */
+   if( maxcsize - atupend > 1 )
+   {
+      SCIP_Real maxcontrib = 1.0;
+
+      for( k = atupend; k < maxcsize; ++k )
+      {
+         SCIP_Real contrib = zsol[cover[k]] * vals[cover[k]];
+
+         if( contrib > maxcontrib )
+            maxcontrib = contrib;
+      }
+      for( k = atupend; k < maxcsize; ++k )
+      {
+         int idx = cover[k];
+
+         sortkeys[k - atupend] = zsol[idx] * vals[idx] + (upper[idx] < 1.5 ? 2.0 * maxcontrib : 0.0);
+      }
+      SCIPsortDownRealInt(sortkeys, cover + atupend, maxcsize - atupend);
+   }
+
+   minlambda = MAX(10.0 * feastol, feastol * REALABS(QUAD_TO_DBL(rhs)));
+   csize = atupend;
+   while( csize < maxcsize && (coverweight - QUAD_TO_DBL(rhs)) <= minlambda )
+   {
+      int idx = cover[csize];
+
+      coverweight += vals[idx] * upper[idx];
+      ++csize;
+   }
+
+   lambda = coverweight - QUAD_TO_DBL(rhs);
+   if( csize == 0 || lambda <= minlambda )
+      goto TERMINATE;
+
+   for( k = 0; k < csize; ++k )
+   {
+      coverflag[cover[k]] = TRUE;
+      sortkeys[k] = vals[cover[k]];
+   }
+
+   /* sort cover elements by descending weight vals[cover[k]] */
+   SCIPsortDownRealInt(sortkeys, cover, csize);
+
+   cplusu[0] = 0.0;
+   cplusm[0] = 0.0;
+   for( k = 0; k < csize; ++k )
+   {
+      int idx = cover[k];
+
+      cplusa[k] = vals[idx];
+      cplusu[k + 1] = cplusu[k] + upper[idx];
+      cplusm[k + 1] = cplusm[k] + upper[idx] * vals[idx];
+   }
+
+   /* Step 2: select base lifting element l in C */
+   lpos = -1;
+   bestend = -1;
+   bestlval = 0.0;
+   bestlatup = TRUE;
+
+   for( k = 0; k < csize; ++k )
+   {
+      int idx = cover[k];
+      SCIP_Real ubk = upper[idx];
+      SCIP_Bool atup = (zsol[idx] >= ubk - feastol);
+      SCIP_Real mju;
+      SCIP_Real muk;
+      SCIP_Real mudiv;
+      SCIP_Real etak;
+      SCIP_Real threshk;
+      SCIP_Real mcplus;
+      SCIP_Real jlval;
+      int end;
+
+      if( atup && !bestlatup )
+         continue;
+
+      mju = ubk * vals[idx];
+      muk = mju - lambda;
+      if( muk <= 10.0 * feastol || vals[idx] < 1000.0 * feastol )
+         continue;
+
+      mudiv = muk / vals[idx];
+      if( SCIPisFeasIntegral(scip, mudiv) )
+         continue;
+
+      etak = ceil(mudiv);
+      threshk = (ubk - etak + 1.0) * vals[idx];
+
+      /* find number of cover elements with vals >= threshk */
+      end = 0;
+      while( end < csize && vals[cover[end]] >= threshk )
+         ++end;
+
+      mcplus = cplusm[end] - (k < end ? mju : 0.0);
+      jlval = mcplus + etak * vals[idx];
+
+      if( jlval > bestlval || (!atup && bestlatup) )
+      {
+         lpos = k;
+         bestend = end;
+         bestlval = jlval;
+         bestlatup = atup;
+      }
+   }
+
+   if( lpos == -1 )
+      goto TERMINATE;
+
+   al = vals[cover[lpos]];
+   ul = upper[cover[lpos]];
+   mlu = ul * al;
+   mu = mlu - lambda;
+   mudival = mu / al;
+   eta = ceil(mudival);
+   r = mu - floor(mudival) * al;
+   if( r < 0.0 )
+      r = 0.0;
+   ul_eta1 = ul - eta + 1.0;
+   thresh = ul_eta1 * al;
+   kmin = (SCIP_Longint)floor(eta - ul - 0.5);
+   kmax = (SCIP_Longint)floor(ul - eta + 0.5);
+   if( kmin > -1 || kmax < 0 )
+      goto TERMINATE;
+
+   /* build C^+ arrays (cover[0..bestend-1] excluding lpos) and cap total upper-bound work */
+   cplussize = 0;
+   totalupper = 0;
+   cplusu[0] = 0.0;
+   cplusm[0] = 0.0;
+   for( k = 0; k < bestend; ++k )
+   {
+      int idx;
+
+      if( k == lpos )
+         continue;
+
+      idx = cover[k];
+      cplusa[cplussize] = vals[idx];
+      cplusub[cplussize] = (int)(upper[idx] + 0.5);
+      totalupper += cplusub[cplussize] + 1;
+      if( totalupper > 2000 )
+         goto TERMINATE;
+      cplusu[cplussize + 1] = cplusu[cplussize] + upper[idx];
+      cplusm[cplussize + 1] = cplusm[cplussize] + upper[idx] * vals[idx];
+      ++cplussize;
+   }
+
+   /* Step 3: evaluate superadditive lifted coefficients and untransform back to original x-space */
+   {
+      SCIP_Real QUAD(cutrhs_q);
+      SCIP_Real QUAD(term);
+      SCIP_Real QUAD(zero);
+      SCIP_Real outcoefs[MICOVER_MAXNNZ];
+      int outinds[MICOVER_MAXNNZ];
+      int outnnz = 0;
+
+      QUAD_ASSIGN(zero, 0.0);
+      SCIPquadprecProdDD(cutrhs_q, ul - eta, r);
+      SCIPquadprecSumQD(cutrhs_q, cutrhs_q, -lambda);
+
+      for( k = 0; k < nnz; ++k )
+      {
+         SCIP_Real cutcoef;
+         int v = tmpinds[k];
+
+         /* clear old entry in tmpcoefs before writing new coefficient */
+         QUAD_ARRAY_STORE(tmpcoefs, v, zero);
+
+         if( coverflag[k] )
+         {
+            cutcoef = -evalMicoverPhi(-vals[k], al, r, kmin);
+            SCIPquadprecProdDD(term, cutcoef, upper[k]);
+            SCIPquadprecSumQQ(cutrhs_q, cutrhs_q, term);
+         }
+         else
+         {
+            if( !evalMicoverGamma(vals[k], al, r, ul_eta1, thresh, kmax, cplussize, cplusa, cplusu, cplusm, cplusub, &cutcoef) )
+            {
+               /* entry k was already zeroed above; zero untouched entries k+1..nnz-1, then TERMINATE clears 0..outnnz-1 */
+               for( i = k + 1; i < nnz; ++i )
+                  QUAD_ARRAY_STORE(tmpcoefs, tmpinds[i], zero);
+               nnz = outnnz;
+               goto TERMINATE;
+            }
+         }
+
+         if( SCIPisZero(scip, cutcoef) )
+            continue;
+
+         if( varsign[k] == +1 )
+         {
+            SCIPquadprecProdDD(term, cutcoef, offset[k]);
+            SCIPquadprecSumQQ(cutrhs_q, cutrhs_q, term);
+            QUAD_ASSIGN(term, cutcoef);
+         }
+         else
+         {
+            SCIPquadprecProdDD(term, -cutcoef, offset[k]);
+            SCIPquadprecSumQQ(cutrhs_q, cutrhs_q, term);
+            QUAD_ASSIGN(term, -cutcoef);
+         }
+
+         tmpinds[outnnz++] = v;
+         QUAD_ARRAY_STORE(tmpcoefs, v, term);
+      }
+
+      nnz = outnnz;
+      if( nnz == 0 )
+         goto TERMINATE;
+
+      SCIP_CALL( postprocessCutQuad(scip, local, tmpinds, tmpcoefs, &nnz, QUAD(&cutrhs_q), &postsuccess) );
+
+      if( postsuccess && nnz > 0 && nnz <= MICOVER_MAXNNZ )
+      {
+         SCIP_Real eff = calcEfficacyDenseStorageQuad(scip, sol, tmpcoefs, QUAD_TO_DBL(cutrhs_q), tmpinds, nnz);
+
+         if( SCIPisEfficacious(scip, eff) && SCIPisGT(scip, eff, *cutefficacy) )
+         {
+            SCIP_Real finalrhs = QUAD_TO_DBL(cutrhs_q);
+            int fnnz = nnz;
+
+            for( k = 0; k < fnnz; ++k )
+            {
+               SCIP_Real QUAD(coef);
+               int j = tmpinds[k];
+
+               QUAD_ARRAY_LOAD(coef, tmpcoefs, j);
+               outcoefs[k] = QUAD_TO_DBL(coef);
+               outinds[k] = j;
+               QUAD_ARRAY_STORE(tmpcoefs, j, zero);
+            }
+            nnz = 0;
+
+            eff = calcEfficacy(scip, sol, outcoefs, finalrhs, outinds, fnnz);
+            if( SCIPisEfficacious(scip, eff) && SCIPisGT(scip, eff, *cutefficacy) )
+            {
+               BMScopyMemoryArray(cutcoefs, outcoefs, fnnz);
+               BMScopyMemoryArray(cutinds, outinds, fnnz);
+               *cutislocal = local;
+               *cutrhs = finalrhs;
+               *cutnnz = fnnz;
+               *cutefficacy = eff;
+               if( cutrank != NULL )
+                  *cutrank = aggrrow->rank + 1;
+               *success = TRUE;
+            }
+         }
+      }
+   }
+
+ TERMINATE:
+   {
+      SCIP_Real QUAD(zero);
+
+      QUAD_ASSIGN(zero, 0.0);
+      for( k = 0; k < nnz; ++k )
+         QUAD_ARRAY_STORE(tmpcoefs, tmpinds[k], zero);
+   }
+#ifndef NDEBUG
+   for( k = 0; k < QUAD_ARRAY_SIZE(nvars); ++k )
+   {
+      if( tmpcoefs[k] != 0.0 )
+      {
+         SCIPdebugMsg(scip, "tmpcoefs have not been reset in calcMixedIntKnapsackCover\n");
+         SCIPABORT();
+      }
+   }
+#endif
+
+   SCIPfreeCleanBufferArray(scip, &tmpcoefs);
+   SCIPfreeBufferArray(scip, &tmpinds);
+
+   return SCIP_OKAY;
+}
+
 /** calculates a lifted knapsack cover cut out of the weighted sum of LP rows given by an aggregation row; the
  *  aggregation row must not contain non-zero weights for modifiable rows, because these rows cannot
  *  participate in the cut.
@@ -12696,6 +13533,18 @@ SCIP_RETCODE SCIPcalcKnapsackCover(
    SCIPfreeBufferArray(scip, &coverstatus);
    SCIPfreeBufferArray(scip, &boundtype);
    SCIPfreeBufferArray(scip, &varsign);
+
+   /* if general integer variables exist, also try a lifted mixed-integer knapsack cover cut */
+   if( SCIPgetNIntVars(scip) + SCIPgetNImplVars(scip) > 0 )
+   {
+      SCIP_Bool misuccess = FALSE;
+
+      SCIP_CALL( calcMixedIntKnapsackCover(scip, sol, allowlocal, aggrrow,
+            cutcoefs, cutrhs, cutinds, cutnnz, cutefficacy, cutrank, cutislocal, &misuccess) );
+
+      if( misuccess )
+         *success = TRUE;
+   }
 
    return SCIP_OKAY;
 }

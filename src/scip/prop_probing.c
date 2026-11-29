@@ -808,6 +808,7 @@ SCIP_RETCODE applyProbing(
    int maxtotaluseless;
    int maxsumuseless;
    int oldnimplications;
+   int nprobedthiscall;
    int i;
    int oldstartidx;
    SCIP_Bool aborted;
@@ -822,6 +823,7 @@ SCIP_RETCODE applyProbing(
    maxsumuseless = (propdata->maxsumuseless > 0 ? propdata->maxsumuseless : INT_MAX);
    oldnimplications = propdata->nimplications;
    totalpropchgbds = 0;
+   nprobedthiscall = 0;
    aborted = FALSE;
    looped = FALSE;
    oldstartidx = *startidx;
@@ -908,14 +910,30 @@ SCIP_RETCODE applyProbing(
             }
          }
 
-         /* check if we already fixed enough variables for this round, or probed on all variables */
-         if( *nfixedvars - oldnfixedvars + *naggrvars - oldnaggrvars >= maxfixings || (looped && oldstartidx == i) )
+         /* check if we already fixed enough variables for this round, or probed on all variables;
+          * during presolving, if probing is on a high-yield streak (>= 25% fixings/aggregations per probed var
+          * and low consecutive useless count), extend the per-round cap up to 40x maxfixings to avoid
+          * repeatedly restarting expensive exhaustive presolvers every 25 fixings
+          */
          {
-            if( *nfixedvars - oldnfixedvars + *naggrvars - oldnaggrvars > 0 )
-               *delay = TRUE;
-            else
-               aborted = TRUE;
-            break;
+            int nfound = *nfixedvars - oldnfixedvars + *naggrvars - oldnaggrvars;
+            int effmaxfixings = maxfixings;
+
+            if( maxfixings < INT_MAX && SCIPgetStage(scip) == SCIP_STAGE_PRESOLVING
+               && nprobedthiscall > 0 && propdata->nuseless < 10
+               && (SCIP_Longint)nfound * 4 >= (SCIP_Longint)nprobedthiscall )
+            {
+               effmaxfixings = (maxfixings <= INT_MAX / 40) ? 40 * maxfixings : INT_MAX;
+            }
+
+            if( nfound >= effmaxfixings || (looped && oldstartidx == i) )
+            {
+               if( nfound > 0 )
+                  *delay = TRUE;
+               else
+                  aborted = TRUE;
+               break;
+            }
          }
 
          /* display probing status */
@@ -934,6 +952,8 @@ SCIP_RETCODE applyProbing(
          if( !SCIPvarIsActive(vars[i]) || SCIPvarIsDeleted(vars[i])
             || SCIPvarGetLbLocal(vars[i]) > 0.5 || SCIPvarGetUbLocal(vars[i]) < 0.5 )
             continue;
+
+         ++nprobedthiscall;
 
          if( propdata->nuseless > 0 )
             propdata->nsumuseless++;

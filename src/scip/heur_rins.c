@@ -61,11 +61,15 @@
 #define HEUR_DESC             "relaxation induced neighborhood search by Danna, Rothberg, and Le Pape"
 #define HEUR_DISPCHAR         SCIP_HEURDISPCHAR_LNS
 #define HEUR_PRIORITY         -1101000
-#define HEUR_FREQ             15
+#define HEUR_FREQ             1
 #define HEUR_FREQOFS          0
 #define HEUR_MAXDEPTH         -1
 #define HEUR_TIMING           SCIP_HEURTIMING_AFTERLPNODE
 #define HEUR_USESSUBSCIP      TRUE      /**< does the heuristic use a secondary SCIP instance? */
+
+#define EFFORT_DEPTHFREQ      15        /**< default depth cadence for normal tree execution */
+#define EFFORT_LPITERS        30000LL   /**< LP iterations between effort-triggered tree calls on slow-LP MIPs */
+#define LPITERS_PER_EFFNODE   250LL     /**< LP iterations equivalent to one effective node for budget scaling */
 
 #define DEFAULT_NODESOFS      500       /* number of nodes added to the contingent of the total nodes          */
 #define DEFAULT_MAXNODES      5000      /* maximum number of nodes to regard in the subproblem                 */
@@ -102,6 +106,7 @@ struct SCIP_HeurData
    SCIP_Real             nodelimit;          /**< the nodelimit employed in the current sub-SCIP, for the event handler*/
    SCIP_Real             lplimfac;           /**< factor by which the limit on the number of LP depends on the node limit */
    SCIP_Longint          usednodes;          /**< nodes already used by RINS in earlier calls                         */
+   SCIP_Longint          lastlpiters;        /**< main-SCIP LP iterations at the last RINS execution                  */
    SCIP_Real             nodesquot;          /**< subproblem nodes in relation to nodes of the original problem       */
    SCIP_Bool             uselprows;          /**< should subproblem be created out of the rows in the LP rows?        */
    SCIP_Bool             copycuts;           /**< if uselprows == FALSE, should all active cuts from cutpool be copied
@@ -451,6 +456,7 @@ SCIP_DECL_HEURINIT(heurInitRins)
 
    /* initialize data */
    heurdata->usednodes = 0;
+   heurdata->lastlpiters = -1;
 
    return SCIP_OKAY;
 }
@@ -461,6 +467,9 @@ static
 SCIP_DECL_HEUREXEC(heurExecRins)
 {  /*lint --e{715}*/
    SCIP_Longint nnodes;
+   SCIP_Longint effnodes;
+   SCIP_Longint nlpiters;
+   SCIP_Bool efforttrigger;
 
    SCIP_HEURDATA* heurdata;                  /* heuristic's data                    */
    SCIP* subscip;                            /* the subproblem created by RINS      */
@@ -470,6 +479,8 @@ SCIP_DECL_HEUREXEC(heurExecRins)
 
    SCIP_RETCODE retcode;                     /* retcode needed for wrapper method  */
 
+   int depth;
+   int freqofs;
    int nvars;
    int nbinvars;
    int nintvars;
@@ -482,15 +493,31 @@ SCIP_DECL_HEUREXEC(heurExecRins)
    assert( result != NULL );
    assert( SCIPhasCurrentNodeLP(scip) );
 
+   /* get heuristic's data */
+   heurdata = SCIPheurGetData(heur);
+   assert( heurdata != NULL );
+
+   depth = SCIPgetDepth(scip);
+   freqofs = SCIPheurGetFreqofs(heur);
+   nlpiters = SCIPgetNLPIterations(scip);
+   if( heurdata->lastlpiters < 0 )
+      heurdata->lastlpiters = nlpiters;
+
+   efforttrigger = (depth > 0 && (nlpiters - heurdata->lastlpiters) >= EFFORT_LPITERS);
+
+   /* gate tree invocations by normal depth cadence or accumulated LP iteration effort on slow-LP MIPs */
+   if( depth > 0 && SCIPheurGetFreq(heur) == 1
+      && (depth < freqofs || ((depth - freqofs) % EFFORT_DEPTHFREQ) != 0) && !efforttrigger )
+   {
+      *result = SCIP_DIDNOTRUN;
+      return SCIP_OKAY;
+   }
+
    *result = SCIP_DELAYED;
 
    /* do not call heuristic of node was already detected to be infeasible */
    if( nodeinfeasible )
       return SCIP_OKAY;
-
-   /* get heuristic's data */
-   heurdata = SCIPheurGetData(heur);
-   assert( heurdata != NULL );
 
    /* only call heuristic, if an optimal LP solution and a feasible solution are at hand */
    if( SCIPgetLPSolstat(scip) != SCIP_LPSOLSTAT_OPTIMAL || SCIPgetNSols(scip) <= 0  )
@@ -505,18 +532,39 @@ SCIP_DECL_HEUREXEC(heurExecRins)
    if( SCIPsolIsOriginal(SCIPgetBestSol(scip)) )
       return SCIP_OKAY;
 
-   /* only call heuristic, if enough nodes were processed since last incumbent */
-   if( SCIPgetNNodes(scip) - SCIPgetSolNodenum(scip,SCIPgetBestSol(scip))  < heurdata->nwaitingnodes)
+   /* only call heuristic, if enough nodes were processed since last incumbent (unless effort-triggered) */
+   if( !efforttrigger && SCIPgetNNodes(scip) - SCIPgetSolNodenum(scip, SCIPgetBestSol(scip)) < heurdata->nwaitingnodes )
       return SCIP_OKAY;
 
    *result = SCIP_DIDNOTRUN;
 
-   /* calculate the maximal number of branching nodes until heuristic is aborted */
-   nnodes = (SCIP_Longint)(heurdata->nodesquot * SCIPgetNNodes(scip));
+   /* calculate the maximal number of branching nodes until heuristic is aborted using effective effort */
+   effnodes = MAX(SCIPgetNNodes(scip), nlpiters / LPITERS_PER_EFFNODE);
+   nnodes = (SCIP_Longint)(heurdata->nodesquot * effnodes);
 
-   /* reward RINS if it succeeded often */
-   nnodes = (SCIP_Longint)(nnodes * (SCIPheurGetNBestSolsFound(heur)+1.0)/(SCIPheurGetNCalls(heur) + 1.0));
-   nnodes -= (SCIP_Longint)(100.0 * SCIPheurGetNCalls(heur));  /* count the setup costs for the sub-MIP as 100 nodes */
+   /* reward RINS if it succeeded often; when the dual bound is stalled at the root bound with a
+    * modest primal gap, keep a healthy reward floor so RINS is not starved on primal-limited models
+    */
+   {
+      SCIP_Real reward = (SCIPheurGetNBestSolsFound(heur) + 1.0) / (SCIPheurGetNCalls(heur) + 1.0);
+      SCIP_Real setupcost = 100.0;
+      SCIP_Real dualbound = SCIPgetDualbound(scip);
+      SCIP_Real dualboundroot = SCIPgetDualboundRoot(scip);
+
+      if( effnodes >= 50
+         && SCIPheurGetNCalls(heur) < 10 + 5 * SCIPheurGetNBestSolsFound(heur)
+         && !SCIPisInfinity(scip, REALABS(dualbound))
+         && !SCIPisInfinity(scip, REALABS(dualboundroot))
+         && REALABS(SCIPrelDiff(dualbound, dualboundroot)) <= 1e-3
+         && SCIPgetGap(scip) <= 0.25 )
+      {
+         reward = MAX(reward, 0.35);
+         setupcost = 25.0;
+      }
+
+      nnodes = (SCIP_Longint)(nnodes * reward);
+      nnodes -= (SCIP_Longint)(setupcost * SCIPheurGetNCalls(heur));  /* count the setup costs for the sub-MIP */
+   }
    nnodes += heurdata->nodesofs;
 
    /* determine the node limit for the current process */
@@ -535,6 +583,8 @@ SCIP_DECL_HEUREXEC(heurExecRins)
 
    if( SCIPisStopped(scip) )
       return SCIP_OKAY;
+
+   heurdata->lastlpiters = nlpiters;
 
    /* allocate buffer storage to hold the RINS fixings */
    SCIP_CALL( SCIPallocBufferArray(scip, &fixedvars, nbinvars + nintvars) );
@@ -591,6 +641,8 @@ SCIP_RETCODE SCIPincludeHeurRins(
 
    /* create Rins primal heuristic data */
    SCIP_CALL( SCIPallocBlockMemory(scip, &heurdata) );
+   heurdata->usednodes = 0;
+   heurdata->lastlpiters = -1;
 
    /* include primal heuristic */
    SCIP_CALL( SCIPincludeHeurBasic(scip, &heur,

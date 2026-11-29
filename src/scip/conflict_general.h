@@ -286,6 +286,27 @@ SCIP_RETCODE SCIPconflictAnalyzeLP(
    SCIP_Bool*            success             /**< pointer to store whether a conflict constraint was created, or NULL */
    );
 
+/** extracts a bound-exceeding dual proof from an already-solved OBJLIMIT LP without performing LP-resolving
+ *  conflict-graph analysis
+ */
+SCIP_RETCODE SCIPconflictAnalyzeLPDualProof(
+   SCIP_CONFLICT*        conflict,           /**< conflict analysis data */
+   SCIP_CONFLICTSTORE*   conflictstore,      /**< conflict store */
+   BMS_BLKMEM*           blkmem,             /**< block memory of transformed problem */
+   SCIP_SET*             set,                /**< global SCIP settings */
+   SCIP_STAT*            stat,               /**< problem statistics */
+   SCIP_PROB*            transprob,          /**< transformed problem */
+   SCIP_PROB*            origprob,           /**< original problem */
+   SCIP_TREE*            tree,               /**< branch and bound tree */
+   SCIP_REOPT*           reopt,              /**< reoptimization data structure */
+   SCIP_LP*              lp,                 /**< LP data */
+   SCIP_BRANCHCAND*      branchcand,         /**< branching candidate storage */
+   SCIP_EVENTQUEUE*      eventqueue,         /**< event queue */
+   SCIP_EVENTFILTER*     eventfilter,        /**< global event filter */
+   SCIP_CLIQUETABLE*     cliquetable,        /**< clique table data structure */
+   SCIP_Bool*            success             /**< pointer to store whether a dual proof was created, or NULL */
+   );
+
 /** gets time in seconds used for analyzing infeasible LP conflicts */
 SCIP_Real SCIPconflictGetInfeasibleLPTime(
    SCIP_CONFLICT*        conflict            /**< conflict analysis data */

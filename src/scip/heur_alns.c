@@ -74,11 +74,15 @@
 #define HEUR_DESC             "Large neighborhood search heuristic that orchestrates the popular neighborhoods Local Branching, RINS, RENS, DINS etc."
 #define HEUR_DISPCHAR         SCIP_HEURDISPCHAR_LNS
 #define HEUR_PRIORITY         -1100500
-#define HEUR_FREQ             20
+#define HEUR_FREQ             1
 #define HEUR_FREQOFS          0
 #define HEUR_MAXDEPTH         -1
 #define HEUR_TIMING           SCIP_HEURTIMING_AFTERNODE | SCIP_HEURTIMING_DURINGLPLOOP
 #define HEUR_USESSUBSCIP      TRUE  /**< does the heuristic use a secondary SCIP instance? */
+
+#define EFFORT_DEPTHFREQ     20     /**< default depth cadence for normal tree execution */
+#define EFFORT_LPITERS       25000LL /**< LP iterations between effort-triggered tree calls on slow-LP MIPs */
+#define LPITERS_PER_EFFNODE  250LL  /**< LP iterations equivalent to one effective node for budget scaling */
 
 #define NNEIGHBORHOODS 9
 
@@ -206,7 +210,7 @@
 /* event handler properties */
 #define EVENTHDLR_NAME         "Alns"
 #define EVENTHDLR_DESC         "LP event handler for " HEUR_NAME " heuristic"
-#define SCIP_EVENTTYPE_ALNS (SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_SOLFOUND | SCIP_EVENTTYPE_BESTSOLFOUND)
+#define SCIP_EVENTTYPE_ALNS (SCIP_EVENTTYPE_LPSOLVED | SCIP_EVENTTYPE_NODESOLVED | SCIP_EVENTTYPE_SOLFOUND | SCIP_EVENTTYPE_BESTSOLFOUND)
 
 /* properties of the ALNS neighborhood statistics table */
 #define TABLE_NAME_NEIGHBORHOOD                  "neighborhood"
@@ -424,6 +428,7 @@ struct SCIP_HeurData
    SCIP_Longint          targetnodes;        /**< targeted number of nodes to start a sub-SCIP */
    SCIP_Longint          minnodes;           /**< minimum number of nodes required to start a sub-SCIP */
    SCIP_Longint          usednodes;          /**< total number of nodes already spent in sub-SCIPs */
+   SCIP_Longint          lastlpiters;        /**< main-SCIP LP iterations at the last ALNS execution */
    SCIP_Longint          waitingnodes;       /**< number of nodes since last incumbent solution that the heuristic should wait */
    SCIP_Real             nodesquot;          /**< fraction of nodes compared to the main SCIP for budget computation */
    SCIP_Real             nodesquotmin;       /**< lower bound on fraction of nodes compared to the main SCIP for budget computation */
@@ -478,6 +483,7 @@ struct SCIP_EventData
    SCIP*                 sourcescip;         /**< original SCIP data structure */
    SCIP_HEUR*            heur;               /**< alns heuristic structure */
    SCIP_Longint          nodelimit;          /**< node limit of the run */
+   SCIP_Longint          lpiterlimit;        /**< LP iteration limit of the run */
    SCIP_Real             lplimfac;           /**< limit fraction of LPs per node to interrupt sub-SCIP */
    NH_STATS*             runstats;           /**< run statistics for the current neighborhood */
    SCIP_Bool             allrewardsmode;     /**< true if solutions should only be checked for reward comparisons */
@@ -487,6 +493,7 @@ struct SCIP_EventData
 struct SolveLimits
 {
    SCIP_Longint          nodelimit;          /**< maximum number of solving nodes for the sub-SCIP */
+   SCIP_Longint          lpiterlimit;        /**< LP iteration limit for the sub-SCIP */
    SCIP_Real             memorylimit;        /**< memory limit for the sub-SCIP */
    SCIP_Real             timelimit;          /**< time limit for the sub-SCIP */
    SCIP_Longint          stallnodes;         /**< maximum number of nodes without (primal) stalling */
@@ -1021,10 +1028,15 @@ SCIP_DECL_EVENTEXEC(eventExecAlns)
       SCIP_CALL( transferSolution(scip, eventdata) );
       break;
    case SCIP_EVENTTYPE_LPSOLVED:
+   case SCIP_EVENTTYPE_NODEFEASIBLE:
+   case SCIP_EVENTTYPE_NODEINFEASIBLE:
+   case SCIP_EVENTTYPE_NODEBRANCHED:
       /* interrupt solution process of sub-SCIP */
-      if( SCIPgetNLPs(scip) > eventdata->lplimfac * eventdata->nodelimit )
+      if( SCIPgetNLPs(scip) > eventdata->lplimfac * eventdata->nodelimit
+         || SCIPgetNLPIterations(scip) >= eventdata->lpiterlimit )
       {
-         SCIPdebugMsg(scip, "interrupt after  %" SCIP_LONGINT_FORMAT " LPs\n", SCIPgetNLPs(scip));
+         SCIPdebugMsg(scip, "interrupt after %" SCIP_LONGINT_FORMAT " LPs (%" SCIP_LONGINT_FORMAT " LP iters)\n",
+            SCIPgetNLPs(scip), SCIPgetNLPIterations(scip));
          SCIP_CALL( SCIPinterruptSolve(scip) );
       }
       break;
@@ -1962,6 +1974,24 @@ SCIP_RETCODE setLimits(
 
    SCIP_CALL( SCIPsetLongintParam(subscip, "limits/nodes", solvelimits->nodelimit) );
    SCIP_CALL( SCIPsetLongintParam(subscip, "limits/stallnodes", solvelimits->stallnodes) );
+   if( solvelimits->lpiterlimit > 0 )
+   {
+      SCIP_Longint curiterlim;
+      SCIP_Longint currootiterlim;
+
+      if( !SCIPisParamFixed(subscip, "lp/iterlim") )
+      {
+         SCIP_CALL( SCIPgetLongintParam(subscip, "lp/iterlim", &curiterlim) );
+         if( curiterlim < 0 || curiterlim > solvelimits->lpiterlimit )
+            SCIP_CALL( SCIPsetLongintParam(subscip, "lp/iterlim", solvelimits->lpiterlimit) );
+      }
+      if( !SCIPisParamFixed(subscip, "lp/rootiterlim") )
+      {
+         SCIP_CALL( SCIPgetLongintParam(subscip, "lp/rootiterlim", &currootiterlim) );
+         if( currootiterlim < 0 || currootiterlim > solvelimits->lpiterlimit )
+            SCIP_CALL( SCIPsetLongintParam(subscip, "lp/rootiterlim", solvelimits->lpiterlimit) );
+      }
+   }
    SCIP_CALL( SCIPsetRealParam(subscip, "limits/time", solvelimits->timelimit) );
    SCIP_CALL( SCIPsetRealParam(subscip, "limits/memory", solvelimits->memorylimit) );
 
@@ -2010,17 +2040,40 @@ SCIP_RETCODE determineLimits(
 
    nodesquot = heurdata->nodesquot;
 
-   /* if the heuristic is used to measure all rewards, it will always be penalized here */
-   if( heurdata->rewardfile == NULL )
-      nodesquot *= (SCIPheurGetNBestSolsFound(heur) + 1.0)/(SCIPheurGetNCalls(heur) + 1.0);
+   /* if the heuristic is used to measure all rewards, it will always be penalized here;
+    * when the dual bound is stalled at the root bound with a modest primal gap, keep a healthy
+    * reward floor and lower per-call setup penalty so ALNS is not starved on primal-limited models
+    */
+   {
+      SCIP_Real dualbound = SCIPgetDualbound(scip);
+      SCIP_Real dualboundroot = SCIPgetDualboundRoot(scip);
+      SCIP_Longint effnodes = MAX(SCIPgetNNodes(scip), SCIPgetNLPIterations(scip) / LPITERS_PER_EFFNODE);
+      SCIP_Bool dualstalled = (effnodes >= 50
+         && SCIPheurGetNCalls(heur) < 10 + 5 * SCIPheurGetNBestSolsFound(heur)
+         && SCIPgetNSols(scip) > 0
+         && !SCIPisInfinity(scip, REALABS(dualbound))
+         && !SCIPisInfinity(scip, REALABS(dualboundroot))
+         && REALABS(SCIPrelDiff(dualbound, dualboundroot)) <= 1e-3
+         && SCIPgetGap(scip) <= 0.25);
+      SCIP_Longint setupcost = dualstalled ? 25LL : 100LL;
 
-   nodesquot = MAX(nodesquot, heurdata->nodesquotmin);
+      if( heurdata->rewardfile == NULL )
+      {
+         SCIP_Real reward = (SCIPheurGetNBestSolsFound(heur) + 1.0) / (SCIPheurGetNCalls(heur) + 1.0);
 
-   /* calculate the search node limit of the heuristic  */
-   solvelimits->stallnodes = (SCIP_Longint)(nodesquot * SCIPgetNNodes(scip));
-   solvelimits->stallnodes += heurdata->nodesoffset;
-   solvelimits->stallnodes -= heurdata->usednodes;
-   solvelimits->stallnodes -= 100 * SCIPheurGetNCalls(heur);
+         if( dualstalled )
+            reward = MAX(reward, 0.35);
+         nodesquot *= reward;
+      }
+
+      nodesquot = MAX(nodesquot, heurdata->nodesquotmin);
+
+      /* calculate the search node limit of the heuristic using effective effort */
+      solvelimits->stallnodes = (SCIP_Longint)(nodesquot * effnodes);
+      solvelimits->stallnodes += heurdata->nodesoffset;
+      solvelimits->stallnodes -= heurdata->usednodes;
+      solvelimits->stallnodes -= setupcost * SCIPheurGetNCalls(heur);
+   }
    solvelimits->stallnodes = MIN(heurdata->maxnodes, solvelimits->stallnodes);
 
    /* use a smaller budget if not all neighborhoods have been initialized yet */
@@ -2028,6 +2081,8 @@ SCIP_RETCODE determineLimits(
    initfactor = (heurdata->nactiveneighborhoods - heurdata->ninitneighborhoods + 1.0) / (heurdata->nactiveneighborhoods + 1.0);
    solvelimits->stallnodes = (SCIP_Longint)(solvelimits->stallnodes * initfactor);
    solvelimits->nodelimit = (SCIP_Longint)(heurdata->maxnodes);
+   solvelimits->lpiterlimit = (solvelimits->stallnodes >= SCIP_LONGINT_MAX / 100LL)
+      ? SCIP_LONGINT_MAX : MAX(25000LL, 100LL * MAX(0LL, solvelimits->stallnodes));
 
    /* check whether we have enough nodes left to call subproblem solving */
    if( solvelimits->stallnodes < heurdata->targetnodes )
@@ -2364,33 +2419,54 @@ SCIP_DECL_HEUREXEC(heurExecAlns)
    if( (heurtiming & SCIP_HEURTIMING_DURINGLPLOOP) && (SCIPgetDepth(scip) > 0 || !heurdata->initduringroot) )
       return SCIP_OKAY;
 
-   /* update internal incumbent solution */
-   if( SCIPgetBestSol(scip) != heurdata->lastcallsol )
+   /* gate tree invocations by normal depth cadence or accumulated LP iteration effort on slow-LP MIPs */
    {
-      heurdata->lastcallsol = SCIPgetBestSol(scip);
-      heurdata->firstcallthissol = SCIPheurGetNCalls(heur);
-   }
+      int depth = SCIPgetDepth(scip);
+      int freqofs = SCIPheurGetFreqofs(heur);
+      SCIP_Longint nlpiters = SCIPgetNLPIterations(scip);
+      SCIP_Bool efforttrigger;
 
-   /* do not run more than a user-defined number of times on each incumbent (-1: no limit) */
-   if( heurdata->maxcallssamesol != -1 )
-   {
-      SCIP_Longint samesollimit = (heurdata->maxcallssamesol > 0) ?
-         heurdata->maxcallssamesol :
-         heurdata->nactiveneighborhoods;
+      if( heurdata->lastlpiters < 0 )
+         heurdata->lastlpiters = nlpiters;
 
-      if( SCIPheurGetNCalls(heur) - heurdata->firstcallthissol >= samesollimit )
+      efforttrigger = (depth > 0 && (nlpiters - heurdata->lastlpiters) >= EFFORT_LPITERS
+         && (SCIPgetNSols(scip) == 0 || SCIPgetGap(scip) > 0.005));
+
+      if( depth > 0 && SCIPheurGetFreq(heur) == 1
+         && (depth < freqofs || ((depth - freqofs) % EFFORT_DEPTHFREQ) != 0) && !efforttrigger )
+         return SCIP_OKAY;
+
+      if( efforttrigger )
+         heurdata->lastlpiters = nlpiters;
+
+      /* update internal incumbent solution */
+      if( SCIPgetBestSol(scip) != heurdata->lastcallsol )
       {
-         SCIPdebugMsg(scip, "Heuristic already called %" SCIP_LONGINT_FORMAT " times on current incumbent\n", SCIPheurGetNCalls(heur) - heurdata->firstcallthissol);
+         heurdata->lastcallsol = SCIPgetBestSol(scip);
+         heurdata->firstcallthissol = SCIPheurGetNCalls(heur);
+      }
+
+      /* do not run more than a user-defined number of times on each incumbent (-1: no limit) */
+      if( heurdata->maxcallssamesol != -1 )
+      {
+         SCIP_Longint samesollimit = (heurdata->maxcallssamesol > 0) ?
+            heurdata->maxcallssamesol :
+            heurdata->nactiveneighborhoods;
+
+         if( SCIPheurGetNCalls(heur) - heurdata->firstcallthissol >= samesollimit )
+         {
+            SCIPdebugMsg(scip, "Heuristic already called %" SCIP_LONGINT_FORMAT " times on current incumbent\n", SCIPheurGetNCalls(heur) - heurdata->firstcallthissol);
+            return SCIP_OKAY;
+         }
+      }
+
+      /* wait for a sufficient number of nodes since last incumbent solution (unless effort-triggered) */
+      if( depth > 0 && !efforttrigger && SCIPgetBestSol(scip) != NULL
+         && (SCIPgetNNodes(scip) - SCIPsolGetNodenum(SCIPgetBestSol(scip))) < heurdata->waitingnodes )
+      {
+         SCIPdebugMsg(scip, "Waiting nodes not satisfied\n");
          return SCIP_OKAY;
       }
-   }
-
-   /* wait for a sufficient number of nodes since last incumbent solution */
-   if( SCIPgetDepth(scip) > 0 && SCIPgetBestSol(scip) != NULL
-      && (SCIPgetNNodes(scip) - SCIPsolGetNodenum(SCIPgetBestSol(scip))) < heurdata->waitingnodes )
-   {
-      SCIPdebugMsg(scip, "Waiting nodes not satisfied\n");
-      return SCIP_OKAY;
    }
 
    run = TRUE;
@@ -2455,6 +2531,7 @@ SCIP_DECL_HEUREXEC(heurExecAlns)
    assert(heurdata->nactiveneighborhoods > neighborhoodidx);
 
    /* allocate memory for variable fixings buffer */
+   heurdata->lastlpiters = SCIPgetNLPIterations(scip);
    SCIP_CALL( SCIPgetVarsData(scip, &vars, &nvars, NULL, NULL, NULL, NULL) );
    SCIP_CALL( SCIPallocBufferArray(scip, &varbuf, nvars) );
    SCIP_CALL( SCIPallocBufferArray(scip, &valbuf, nvars) );
@@ -2602,6 +2679,7 @@ SCIP_DECL_HEUREXEC(heurExecAlns)
 
       /* copy the necessary data into the event data to create new solutions */
       eventdata.nodelimit = solvelimits.nodelimit;  /*lint !e644*/
+      eventdata.lpiterlimit = solvelimits.lpiterlimit;
       eventdata.lplimfac = heurdata->lplimfac;
       eventdata.heur = heur;
       eventdata.sourcescip = scip;
@@ -3911,6 +3989,7 @@ SCIP_DECL_HEURINITSOL(heurInitsolAlns)
    }
 
    heurdata->usednodes = 0;
+   heurdata->lastlpiters = -1;
    heurdata->ninitneighborhoods = heurdata->nactiveneighborhoods;
 
    heurdata->lastcallsol = NULL;
