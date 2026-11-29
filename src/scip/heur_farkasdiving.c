@@ -56,6 +56,7 @@
 #include "scip/scip_param.h"
 #include "scip/scip_prob.h"
 #include "scip/scip_sol.h"
+#include "scip/scip_solvingstats.h"
 #include "scip/scip_tree.h"
 
 
@@ -374,6 +375,10 @@ SCIP_DECL_HEUREXEC(heurExecFarkasdiving)
 
    /* terminate if the heuristic has been disabled */
    if( heurdata->disabled )
+      return SCIP_OKAY;
+
+   /* farkasdiving targets feasibility; skip tree calls once a tight incumbent is already known */
+   if( SCIPgetDepth(scip) > 0 && SCIPgetNSols(scip) > 0 && SCIPgetGap(scip) <= 0.02 )
       return SCIP_OKAY;
 
    /* check some simple global properties that are needed to run this heuristic */
