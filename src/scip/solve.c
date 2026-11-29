@@ -4558,6 +4558,19 @@ SCIP_RETCODE solveNodeLP(
    }
    assert(SCIPsepastoreGetNCuts(sepastore) == 0);
 
+   /* if the initial node LP exceeded the objective limit, SCIPnodeUpdateLowerboundLP() already cut off the focus node
+    * so applyBounding() below will set *cutoff = TRUE and skip priceAndCutLoop(); run bound-exceeding LP conflict
+    * analysis here so initial-LP objective cutoffs generate dual-proof and conflict-graph clauses just like cut-loop
+    * objective cutoffs do
+    */
+   if( !initiallpsolved && !(*cutoff) && !(*lperror) && SCIPtreeGetCurrentDepth(tree) > 0
+      && lp->flushed && lp->solved && SCIPlpIsRelax(lp) && SCIPprobAllColsInLP(transprob, set, lp)
+      && SCIPlpGetSolstat(lp) == SCIP_LPSOLSTAT_OBJLIMIT )
+   {
+      SCIP_CALL( SCIPconflictAnalyzeLP(conflict, conflictstore, blkmem, set, stat, transprob, origprob, tree, reopt,
+            lp, branchcand, eventqueue, eventfilter, cliquetable, NULL) );
+   }
+
    /* check for infeasible node by bounding */
    SCIP_CALL( applyBounding(blkmem, set, stat, transprob, origprob, primal, tree, reopt, lp, branchcand, eventqueue, eventfilter, conflict, cliquetable, cutoff) );
 #ifdef SCIP_DEBUG
