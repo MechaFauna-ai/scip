@@ -1113,18 +1113,23 @@ SCIP_RETCODE separateCuts(
    /* on large clique graphs, avoid spending tens/hundreds of seconds in repeated low-yield tclique searches */
    if( sol == NULL && sepadata->maxtreenodes > 0 && tcliquegraph->nnodes > 5000 )
    {
-      if( sepadata->ntotallpcalls >= 10 && sepadata->ntotallpcuts < 2 * sepadata->ntotallpcalls
+      int backoff = 0;
+
+      if( sepadata->ntotallpcalls >= 10
+         && (SCIP_Longint)sepadata->ntotallpcuts < 2LL * (SCIP_Longint)sepadata->ntotallpcalls
          && (tcliquegraph->cliquetable == NULL || tcliquegraph->nnodes > 15000) )
       {
-         *result = SCIP_DIDNOTRUN;
-         sepadata->sol = NULL;
-         return SCIP_OKAY;
+         backoff = 32;
       }
 
       if( sepadata->nconsecfails >= 3 )
       {
-         int backoff = 1 << MIN(sepadata->nconsecfails - 2, 6);
+         int failbackoff = 1 << MIN(sepadata->nconsecfails - 2, 6);
+         backoff = MAX(backoff, failbackoff);
+      }
 
+      if( backoff > 0 )
+      {
          if( sepadata->nskipped < backoff )
          {
             ++sepadata->nskipped;
