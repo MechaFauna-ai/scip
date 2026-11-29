@@ -95,7 +95,12 @@ struct SCIP_SepaData
    int                   maxzeroextensions;  /**< maximal number of zero-valued variables extending the clique (-1: no limit) */
    SCIP_Real             cliquetablemem;     /**< maximal memory size of dense clique table (in kb) */
    SCIP_Real             cliquedensity;      /**< minimal density of cliques to use a dense clique table */
+   SCIP_Real             totallpsearchtime;  /**< cumulative time spent in completed LP tcliqueMaxClique searches */
    int                   ncuts;              /**< number of cuts found */
+   int                   ntotallpcalls;      /**< number of LP clique searches performed in current solve */
+   int                   ntotallpcuts;       /**< total clique cuts found on LP solutions in current solve */
+   int                   nconsecfails;       /**< consecutive LP clique searches without cuts or cutoff */
+   int                   nskipped;           /**< skipped LP calls since last backoff attempt */
    SCIP_Bool             tcliquegraphloaded; /**< TRUE if tcliquegraph is already loaded (tcliquegraph can be NULL),
                                               *   FALSE otherwise */
    SCIP_Bool             cutoff;             /**< whether the clique algorithm detected a cutoff */
@@ -1106,6 +1111,52 @@ SCIP_RETCODE separateCuts(
    tcliquegraph = sepadata->tcliquegraph;
    assert(tcliquegraph != NULL);
 
+   /* on large clique graphs, avoid spending tens/hundreds of seconds in repeated low-yield tclique searches */
+   if( sol == NULL && sepadata->maxtreenodes > 0 && tcliquegraph->nnodes > 5000 )
+   {
+      int backoff = 0;
+
+      /* back off heavily once completed LP clique searches are slow with low cut yield per second */
+      if( sepadata->ntotallpcalls >= 2 )
+      {
+         if( sepadata->totallpsearchtime >= 10.0
+            && (SCIP_Real)sepadata->ntotallpcuts < 5.0 * sepadata->totallpsearchtime )
+         {
+            backoff = 1024;
+         }
+         else if( sepadata->totallpsearchtime >= 3.0
+            && (SCIP_Real)sepadata->ntotallpcuts < 10.0 * sepadata->totallpsearchtime )
+         {
+            backoff = 32;
+         }
+      }
+
+      if( sepadata->ntotallpcalls >= 10
+         && (SCIP_Longint)sepadata->ntotallpcuts < 2LL * (SCIP_Longint)sepadata->ntotallpcalls
+         && (tcliquegraph->cliquetable == NULL || tcliquegraph->nnodes > 15000) )
+      {
+         backoff = MAX(backoff, 32);
+      }
+
+      if( sepadata->nconsecfails >= 3 )
+      {
+         int failbackoff = 1 << MIN(sepadata->nconsecfails - 2, 6);
+         backoff = MAX(backoff, failbackoff);
+      }
+
+      if( backoff > 0 )
+      {
+         if( sepadata->nskipped < backoff )
+         {
+            ++sepadata->nskipped;
+            *result = SCIP_DIDNOTRUN;
+            sepadata->sol = NULL;
+            return SCIP_OKAY;
+         }
+         sepadata->nskipped = 0;
+      }
+   }
+
    /* store LP-solution in sepadata and update weights in tclique data structure */
    SCIP_CALL( SCIPallocBufferArray(scip, &sepadata->varsolvals, tcliquegraph->nnodes) );
    SCIP_CALL( SCIPgetSolVals(scip, sol, tcliquegraph->nnodes, tcliquegraph->vars, sepadata->varsolvals) );
@@ -1115,16 +1166,39 @@ SCIP_RETCODE separateCuts(
    maxtreenodes = (sepadata->maxtreenodes == -1 ? INT_MAX : sepadata->maxtreenodes);
    maxzeroextensions = (sepadata->maxzeroextensions == -1 ? INT_MAX : sepadata->maxzeroextensions);
 
+   /* scale tclique search limits inversely with graph size on large conflict graphs */
+   if( tcliquegraph->nnodes > 5000 )
+   {
+      int scalednodes = (int)MAX(100LL, 10000000LL / (SCIP_Longint)tcliquegraph->nnodes);
+      int scaledzext = (int)MAX(50LL, 5000000LL / (SCIP_Longint)tcliquegraph->nnodes);
+
+      if( sepadata->maxtreenodes > 0 && maxtreenodes > scalednodes )
+         maxtreenodes = scalednodes;
+      if( sepadata->maxzeroextensions > 0 && maxzeroextensions > scaledzext )
+         maxzeroextensions = scaledzext;
+   }
+
    SCIPdebugMsg(scip, "searching for violated clique cuts\n");
 
    sepadata->retcode = SCIP_OKAY;
 
    /* finds maximum weight clique in tclique */
    SCIP_CALL( SCIPallocBufferArray(scip, &cliquenodes, tcliquegraph->nnodes) );
-   tcliqueMaxClique(tcliqueGetnnodesClique, tcliqueGetweightsClique, tcliqueIsedgeClique, tcliqueSelectadjnodesClique,
-      tcliquegraph, tcliqueNewsolClique, (TCLIQUE_DATA*)sepadata,
-      cliquenodes, &ncliquenodes, &cliqueweight, (int)sepadata->scaleval-1, (int)sepadata->scaleval+1,
-      maxtreenodes, sepadata->backtrackfreq, maxzeroextensions, -1, NULL, &tcliquestatus);
+   {
+      SCIP_Real searchstart = (sol == NULL ? SCIPsepaGetTime(sepa) : 0.0);
+
+      tcliqueMaxClique(tcliqueGetnnodesClique, tcliqueGetweightsClique, tcliqueIsedgeClique, tcliqueSelectadjnodesClique,
+         tcliquegraph, tcliqueNewsolClique, (TCLIQUE_DATA*)sepadata,
+         cliquenodes, &ncliquenodes, &cliqueweight, (int)sepadata->scaleval-1, (int)sepadata->scaleval+1,
+         maxtreenodes, sepadata->backtrackfreq, maxzeroextensions, -1, NULL, &tcliquestatus);
+
+      if( sol == NULL )
+      {
+         SCIP_Real searchdelta = SCIPsepaGetTime(sepa) - searchstart;
+         if( searchdelta > 0.0 )
+            sepadata->totallpsearchtime += searchdelta;
+      }
+   }
 
    /* in case an internal error occurred during the maximal clique computation, evaluate that one */
    SCIP_CALL( sepadata->retcode );
@@ -1135,11 +1209,36 @@ SCIP_RETCODE separateCuts(
    SCIPfreeBufferArray(scip, &cliquenodes);
    SCIPfreeBufferArray(scip, &sepadata->varsolvals);
 
-   /* adjust result code */
+   /* adjust result code and update LP yield statistics */
+   if( sol == NULL && sepadata->ntotallpcalls < INT_MAX )
+      ++sepadata->ntotallpcalls;
+
    if ( sepadata->cutoff )
+   {
       *result = SCIP_CUTOFF;
+      if( sol == NULL )
+      {
+         sepadata->nconsecfails = 0;
+         sepadata->nskipped = 0;
+      }
+   }
    else if( sepadata->ncuts > 0 )
+   {
       *result = SCIP_SEPARATED;
+      if( sol == NULL )
+      {
+         if( sepadata->ntotallpcuts <= INT_MAX - sepadata->ncuts )
+            sepadata->ntotallpcuts += sepadata->ncuts;
+         else
+            sepadata->ntotallpcuts = INT_MAX;
+         sepadata->nconsecfails = 0;
+         sepadata->nskipped = 0;
+      }
+   }
+   else if( sol == NULL && sepadata->nconsecfails < 100 )
+   {
+      ++sepadata->nconsecfails;
+   }
 
    /* better reset the sol pointer in sepadata to avoid having an invalid pointer */
    sepadata->sol = NULL;
@@ -1201,6 +1300,11 @@ SCIP_DECL_SEPAEXITSOL(sepaExitsolClique)
    }
    assert(sepadata->tcliquegraph == NULL);
    sepadata->tcliquegraphloaded = FALSE;
+   sepadata->totallpsearchtime = 0.0;
+   sepadata->ntotallpcalls = 0;
+   sepadata->ntotallpcuts = 0;
+   sepadata->nconsecfails = 0;
+   sepadata->nskipped = 0;
 
    return SCIP_OKAY;
 }
@@ -1268,6 +1372,11 @@ SCIP_RETCODE SCIPincludeSepaClique(
    sepadata->varsolvals = NULL;
    sepadata->ncalls = 0;
    sepadata->ncuts = 0;
+   sepadata->totallpsearchtime = 0.0;
+   sepadata->ntotallpcalls = 0;
+   sepadata->ntotallpcuts = 0;
+   sepadata->nconsecfails = 0;
+   sepadata->nskipped = 0;
    sepadata->tcliquegraphloaded = FALSE;
 
    /* include separator */
