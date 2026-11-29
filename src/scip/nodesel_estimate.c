@@ -33,12 +33,14 @@
 #include "scip/nodesel_estimate.h"
 #include "scip/pub_message.h"
 #include "scip/pub_nodesel.h"
+#include "scip/pub_sol.h"
 #include "scip/pub_tree.h"
 #include "scip/scip_mem.h"
 #include "scip/scip_message.h"
 #include "scip/scip_nodesel.h"
 #include "scip/scip_numerics.h"
 #include "scip/scip_param.h"
+#include "scip/scip_sol.h"
 #include "scip/scip_solvingstats.h"
 #include "scip/scip_tree.h"
 
@@ -60,6 +62,7 @@
 #define DEFAULT_BESTNODEFREQ         10 /**< frequency at which the best node instead of the best estimate is selected (0: never) */
 #define DEFAULT_BREADTHFIRSTDEPTH    -1 /**< depth until breadth-first search is applied (-1: never) */
 #define DEFAULT_PLUNGEOFFSET          0 /**< number of nodes before doing plunging the first time */
+#define DEFAULT_ADAPTIVEBESTBOUND  TRUE /**< should bestnodefreq switch to 1 when gap is small or incumbent is stale? */
 
 
 /** node selector data for best estimate search node selection */
@@ -75,6 +78,7 @@ struct SCIP_NodeselData
                                               *   (0: never) */
    int                   breadthfirstdepth;  /**< depth until breadth-fisrt search is applied */
    int                   plungeoffset;       /**< number of nodes before doing plunging the first time */
+   SCIP_Bool             adaptivebestbound;  /**< should bestnodefreq switch to 1 when gap is small or incumbent is stale? */
 };
 
 
@@ -166,6 +170,22 @@ SCIP_DECL_NODESELSELECT(nodeselSelectEstimate)
    }
 
    bestnodefreq = (nodeseldata->bestnodefreq == 0 ? INT_MAX : nodeseldata->bestnodefreq);
+   if( nodeseldata->adaptivebestbound && nodeseldata->bestnodefreq > 1 )
+   {
+      SCIP_SOL* bestsol = SCIPgetBestSol(scip);
+
+      if( bestsol != NULL )
+      {
+         SCIP_Real gap = SCIPgetGap(scip);
+
+         if( gap <= 0.01
+            || (gap <= 0.05 && (SCIPsolGetRunnum(bestsol) < SCIPgetNRuns(scip)
+               || (SCIPgetNNodes(scip) - SCIPsolGetNodenum(bestsol)) >= 1000)) )
+         {
+            bestnodefreq = 1;
+         }
+      }
+   }
 
    /* check if we don't want to do plunging yet */
    if( SCIPgetNNodes(scip) < nodeseldata->plungeoffset )
@@ -407,6 +427,10 @@ SCIP_RETCODE SCIPincludeNodeselEstimate(
          "nodeselection/estimate/plungeoffset",
          "number of nodes before doing plunging the first time",
          &nodeseldata->plungeoffset, FALSE, DEFAULT_PLUNGEOFFSET, 0, INT_MAX, NULL, NULL) );
+   SCIP_CALL( SCIPaddBoolParam(scip,
+         "nodeselection/estimate/adaptivebestbound",
+         "should bestnodefreq switch to 1 when gap is small or incumbent is stale?",
+         &nodeseldata->adaptivebestbound, TRUE, DEFAULT_ADAPTIVEBESTBOUND, NULL, NULL) );
 
    return SCIP_OKAY;
 }
