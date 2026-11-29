@@ -1593,6 +1593,7 @@ SCIP_RETCODE tightenDualproof(
       if( stripcont )
       {
          int ncancelled = 0;
+         int nremcont = 0;
 
          /* remove all continuous/implied-integral variables that have equal global and local bounds
           * (ub or lb depend on the sign) from the proof
@@ -1630,6 +1631,7 @@ SCIP_RETCODE tightenDualproof(
 
                if( !SCIPsetIsEQ(set, glbbd, locbd) )
                {
+                  ++nremcont;
                   i++;
                   continue;
                }
@@ -1642,6 +1644,7 @@ SCIP_RETCODE tightenDualproof(
                 */
                if( !isfinite(term) || SCIPsetIsInfinity(set, REALABS(term)) )
                {
+                  ++nremcont;
                   i++;
                   continue;
                }
@@ -1650,6 +1653,7 @@ SCIP_RETCODE tightenDualproof(
                   && ((glbbd != 0.0 && REALABS(term) < DBL_MIN)
                      || REALABS(term) > 1e9 * (1.0 + REALABS(oldrhs))) )
                {
+                  ++nremcont;
                   i++;
                   continue;
                }
@@ -1661,6 +1665,7 @@ SCIP_RETCODE tightenDualproof(
 
                if( !isfinite(newrhs) || SCIPsetIsInfinity(set, REALABS(newrhs)) )
                {
+                  ++nremcont;
                   i++;
                   continue;
                }
@@ -1678,6 +1683,259 @@ SCIP_RETCODE tightenDualproof(
                --nnz;
                ++ncancelled;
             }
+         }
+
+         /* substitute remaining continuous/implied-integral variables whose local bound is explained
+          * by a globally valid binary VUB/VLB (e.g., x <= a*y + b for val < 0, x >= a*y + b for val > 0)
+          */
+         if( nremcont > 0 && nnz > 1 )
+         {
+            int* varpos;
+            int nprobvars = transprob->nvars;
+
+            SCIP_CALL( SCIPsetAllocBufferArray(set, &varpos, nprobvars) );
+            for( i = 0; i < nprobvars; ++i )
+               varpos[i] = -1;
+            for( i = 0; i < nnz; ++i )
+               varpos[inds[i]] = i;
+
+            for( i = 0; i < nnz && nnz > 1; )
+            {
+               int idx = inds[i];
+               SCIP_VAR* x = vars[idx];
+               SCIP_Real val = vals[i];
+               SCIP_VAR** vbdvars;
+               SCIP_Real* vbdcoefs;
+               SCIP_Real* vbdconsts;
+               int nvbds;
+               int v;
+               SCIP_Bool substituted = FALSE;
+
+               if( SCIPvarIsNonimpliedIntegral(x) )
+               {
+                  ++i;
+                  continue;
+               }
+
+               if( val < 0.0 )
+               {
+                  nvbds = SCIPvarGetNVubs(x);
+                  vbdvars = SCIPvarGetVubVars(x);
+                  vbdcoefs = SCIPvarGetVubCoefs(x);
+                  vbdconsts = SCIPvarGetVubConstants(x);
+               }
+               else
+               {
+                  nvbds = SCIPvarGetNVlbs(x);
+                  vbdvars = SCIPvarGetVlbVars(x);
+                  vbdcoefs = SCIPvarGetVlbCoefs(x);
+                  vbdconsts = SCIPvarGetVlbConstants(x);
+               }
+
+               int bestv = -1;
+               SCIP_Real besta = 0.0;
+               SCIP_Real bestb = 0.0;
+               SCIP_Real bestnegerr = 0.0;
+               int bestyidx = -1;
+
+               for( v = 0; v < nvbds; ++v )
+               {
+                  SCIP_VAR* vbdvar = vbdvars[v];
+                  SCIP_Real a = vbdcoefs[v];
+                  SCIP_Real b = vbdconsts[v];
+                  SCIP_Real negerr = 0.0;
+                  SCIP_Real ylim;
+                  SCIP_Real delta;
+                  SCIP_Real termb;
+                  int yidx;
+
+                  if( !isfinite(a) || !isfinite(b)
+                     || SCIPsetIsZero(set, a)
+                     || SCIPsetIsInfinity(set, REALABS(a))
+                     || SCIPsetIsInfinity(set, REALABS(b)) )
+                     continue;
+
+                  /* resolve only active or binary-negated (v = 1 - y) VBD variables with explicit rounding bound */
+                  if( SCIPvarGetStatus(vbdvar) == SCIP_VARSTATUS_NEGATED )
+                  {
+                     SCIP_Real negconst = SCIPvarGetNegationConstant(vbdvar);
+
+                     if( negconst != 1.0 && negconst != 0.0 )
+                        continue;
+
+                     vbdvar = SCIPvarGetNegationVar(vbdvar);
+                     if( negconst == 1.0 )
+                     {
+                        if( b != 0.0 )
+                           negerr = MAX(DBL_MIN, 4.0 * DBL_EPSILON * (REALABS(a) + REALABS(b)));
+                        b = b + a;
+                     }
+                     a = -a;
+                  }
+
+                  if( !isfinite(a) || !isfinite(b)
+                     || SCIPsetIsZero(set, a)
+                     || SCIPsetIsInfinity(set, REALABS(a))
+                     || SCIPsetIsInfinity(set, REALABS(b))
+                     || !SCIPvarIsActive(vbdvar)
+                     || !SCIPvarIsNonimpliedIntegral(vbdvar)
+                     || !SCIPvarIsBinary(vbdvar)
+                     || SCIPvarGetLbGlobal(vbdvar) < 0.0
+                     || SCIPvarGetUbGlobal(vbdvar) > 1.0 )
+                     continue;
+
+                  yidx = SCIPvarGetProbindex(vbdvar);
+                  if( yidx < 0 || yidx >= nprobvars || yidx == idx )
+                     continue;
+
+                  /* verify VUB/VLB explains local bound of x at current node so proof stays tight */
+                  if( val < 0.0 )
+                  {
+                     ylim = (a > 0.0) ? curvarubs[yidx] : curvarlbs[yidx];
+                     if( !isfinite(ylim) || !SCIPsetIsLE(set, a * ylim + b, curvarubs[idx]) )
+                        continue;
+                  }
+                  else
+                  {
+                     ylim = (a > 0.0) ? curvarlbs[yidx] : curvarubs[yidx];
+                     if( !isfinite(ylim) || !SCIPsetIsGE(set, a * ylim + b, curvarlbs[idx]) )
+                        continue;
+                  }
+
+                  delta = val * a;
+                  termb = val * b;
+                  if( !isfinite(delta) || SCIPsetIsInfinity(set, REALABS(delta))
+                     || REALABS(delta) < DBL_MIN
+                     || REALABS(delta) > 1e9 * (1.0 + REALABS(proofset->rhs))
+                     || !isfinite(termb) || SCIPsetIsInfinity(set, REALABS(termb))
+                     || (b != 0.0 && REALABS(termb) < DBL_MIN)
+                     || REALABS(termb) > 1e9 * (1.0 + REALABS(proofset->rhs)) )
+                     continue;
+
+                  /* prefer a binary VBD variable already present in the proofset to reduce nnz */
+                  if( varpos[yidx] >= 0 )
+                  {
+                     bestv = v;
+                     besta = a;
+                     bestb = b;
+                     bestnegerr = negerr;
+                     bestyidx = yidx;
+                     break;
+                  }
+
+                  if( bestv < 0 && !SCIPsetIsZero(set, delta) )
+                  {
+                     bestv = v;
+                     besta = a;
+                     bestb = b;
+                     bestnegerr = negerr;
+                     bestyidx = yidx;
+                  }
+               }
+
+               if( bestv >= 0 )
+               {
+                  SCIP_Real delta = val * besta;
+                  SCIP_Real termb = val * bestb;
+                  SCIP_Real negtermerr = (bestnegerr > 0.0) ? MAX(DBL_MIN, REALABS(val) * bestnegerr) : 0.0;
+                  SCIP_Real rounderr;
+                  SCIP_Real newrhs;
+                  int yidx = bestyidx;
+                  int ypos = varpos[yidx];
+
+                  assert(yidx != idx);
+
+                  if( !isfinite(negtermerr) || SCIPsetIsInfinity(set, negtermerr) )
+                  {
+                     ++i;
+                     continue;
+                  }
+
+                  rounderr = (bestb != 0.0 ? MAX(DBL_MIN, 4.0 * DBL_EPSILON * (REALABS(proofset->rhs) + REALABS(termb))) : 0.0)
+                     + MAX(DBL_MIN, 4.0 * DBL_EPSILON * REALABS(delta))
+                     + negtermerr;
+                  newrhs = (proofset->rhs - termb) + rounderr;
+
+                  if( ypos >= 0 )
+                  {
+                     SCIP_Real oldyval = vals[ypos];
+                     SCIP_Real newyval = oldyval + delta;
+                     SCIP_Real sumerr = MAX(DBL_MIN, 4.0 * DBL_EPSILON * (REALABS(oldyval) + REALABS(delta)));
+                     SCIP_Bool cancels = SCIPsetIsZero(set, newyval);
+
+                     /* avoid collapsing entire proof to 0 entries */
+                     if( !(cancels && nnz <= 2) )
+                     {
+                        newrhs += sumerr + (cancels ? REALABS(newyval) : 0.0);
+                        if( isfinite(newyval) && !SCIPsetIsInfinity(set, REALABS(newyval))
+                           && isfinite(newrhs) && !SCIPsetIsInfinity(set, REALABS(newrhs)) )
+                        {
+                           /* remove x at i via swap-with-last */
+                           --proofset->nnz;
+                           --nnz;
+                           varpos[idx] = -1;
+                           if( i < nnz )
+                           {
+                              inds[i] = inds[nnz];
+                              vals[i] = vals[nnz];
+                              varpos[inds[i]] = i;
+                           }
+                           inds[nnz] = 0;
+                           vals[nnz] = 0.0;
+
+                           /* update y at its (possibly moved) position */
+                           ypos = varpos[yidx];
+                           assert(ypos >= 0 && ypos < nnz && inds[ypos] == yidx);
+                           proofset->rhs = newrhs;
+                           if( cancels )
+                           {
+                              --proofset->nnz;
+                              --nnz;
+                              varpos[yidx] = -1;
+                              if( ypos < nnz )
+                              {
+                                 inds[ypos] = inds[nnz];
+                                 vals[ypos] = vals[nnz];
+                                 varpos[inds[ypos]] = ypos;
+                              }
+                              inds[nnz] = 0;
+                              vals[nnz] = 0.0;
+                              if( ypos < i )
+                                 i = ypos;
+                           }
+                           else
+                           {
+                              vals[ypos] = newyval;
+                           }
+
+                           ++ncancelled;
+                           substituted = TRUE;
+                        }
+                     }
+                  }
+                  else
+                  {
+                     if( !SCIPsetIsZero(set, delta)
+                        && isfinite(newrhs) && !SCIPsetIsInfinity(set, REALABS(newrhs)) )
+                     {
+                        /* replace x at i in-place with y */
+                        varpos[idx] = -1;
+                        inds[i] = yidx;
+                        vals[i] = delta;
+                        varpos[yidx] = i;
+                        proofset->rhs = newrhs;
+                        ++i;
+                        ++ncancelled;
+                        substituted = TRUE;
+                     }
+                  }
+               }
+
+               if( !substituted )
+                  ++i;
+            }
+
+            SCIPsetFreeBufferArray(set, &varpos);
          }
 
          if( ncancelled > 0 && proofset->conflicttype == SCIP_CONFTYPE_BNDEXCEEDING )
