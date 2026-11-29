@@ -10656,6 +10656,13 @@ SCIP_RETCODE tightenWeights(
             assert(clqpart[w] <= w);
 #endif
 
+         /* avoid blowing up the constraint count on large big-M knapsacks */
+         if( nclq > 500 )
+         {
+            SCIPfreeBufferArray(scip, &clqpart);
+            return SCIP_OKAY;
+         }
+
          SCIPdebugMsg(scip, "Disaggregating knapsack constraint <%s> due to clique information.\n", SCIPconsGetName(cons));
 
          /* allocate temporary memory */
