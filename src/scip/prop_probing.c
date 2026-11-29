@@ -807,6 +807,7 @@ SCIP_RETCODE applyProbing(
    int maxuseless;
    int maxtotaluseless;
    int maxsumuseless;
+   int oldnimplications;
    int i;
    int oldstartidx;
    SCIP_Bool aborted;
@@ -819,6 +820,7 @@ SCIP_RETCODE applyProbing(
    maxuseless = (propdata->maxuseless > 0 ? propdata->maxuseless : INT_MAX);
    maxtotaluseless = (propdata->maxtotaluseless > 0 ? propdata->maxtotaluseless : INT_MAX);
    maxsumuseless = (propdata->maxsumuseless > 0 ? propdata->maxsumuseless : INT_MAX);
+   oldnimplications = propdata->nimplications;
    totalpropchgbds = 0;
    aborted = FALSE;
    looped = FALSE;
@@ -857,11 +859,13 @@ SCIP_RETCODE applyProbing(
          /* check whether probing should be aborted */
          {
             int nfoundthiscall = *nfixedvars - oldnfixedvars + *naggrvars - oldnaggrvars;
-            SCIP_Longint propworkcap = (nfoundthiscall < 25) ? 1000000LL : 4000000LL;
+            int nimplsthiscall = propdata->nimplications - oldnimplications;
+            SCIP_Bool lowyield = (nfoundthiscall < 25 && nimplsthiscall < 500);
+            SCIP_Bool hitlowyieldcap = (lowyield && totalpropchgbds >= 1000000LL);
 
             if( propdata->nuseless >= maxuseless || propdata->ntotaluseless >= maxtotaluseless
                || propdata->nsumuseless >= maxsumuseless || SCIPisStopped(scip)
-               || totalpropchgbds >= propworkcap )
+               || hitlowyieldcap )
             {
                SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
                   "   (%.1fs) probing: %d/%d (%.1f%%) - %d fixings, %d aggregations, %d implications, %d bound changes\n",
@@ -888,10 +892,10 @@ SCIP_RETCODE applyProbing(
                      "   (%.1fs) probing aborted: %d/%d useless probings in total\n", SCIPgetSolvingTime(scip),
                      propdata->nsumuseless, maxsumuseless);
                }
-               else if( totalpropchgbds >= propworkcap )
+               else if( hitlowyieldcap )
                {
                   SCIPverbMessage(scip, SCIP_VERBLEVEL_HIGH, NULL,
-                     "   (%.1fs) probing aborted: %" SCIP_LONGINT_FORMAT " propagated bound changes reached work cap\n",
+                     "   (%.1fs) probing aborted: %" SCIP_LONGINT_FORMAT " propagated bound changes reached low-yield work cap\n",
                      SCIPgetSolvingTime(scip), totalpropchgbds);
                }
                else
