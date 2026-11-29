@@ -155,6 +155,8 @@ struct SCIP_SepaData
    SCIP_Bool             sepcmir;            /**< whether cMIR cuts should be separated in the current call */
    SCIP_Bool             aggrintvars;        /**< should general integer variables without binary variable bounds be aggregated out? */
    int                   vartypeusevbds;     /**< variable types for which variable bound substitution is allowed in cMIR */
+   int                   treezerocalls;      /**< consecutive non-root LP calls without cuts */
+   int                   treeskipcnt;        /**< remaining non-root LP calls to skip during backoff */
    SCIP_SEPA*            cmir;               /**< separator for adding cmir cuts */
    SCIP_SEPA*            flowcover;          /**< separator for adding flowcover cuts */
    SCIP_SEPA*            knapsackcover;      /**< separator for adding knapsack cover cuts */
@@ -1633,10 +1635,27 @@ SCIP_DECL_SEPAFREE(sepaFreeAggregation)
    return SCIP_OKAY;
 }
 
+/** solving process initialization method of separator (called when branch and bound process is about to begin) */
+static
+SCIP_DECL_SEPAINITSOL(sepaInitsolAggregation)
+{  /*lint --e{715}*/
+   SCIP_SEPADATA* sepadata;
+
+   sepadata = SCIPsepaGetData(sepa);
+   assert(sepadata != NULL);
+
+   sepadata->treezerocalls = 0;
+   sepadata->treeskipcnt = 0;
+
+   return SCIP_OKAY;
+}
+
 /** LP solution separation method of separator */
 static
 SCIP_DECL_SEPAEXECLP(sepaExeclpAggregation)
 {  /*lint --e{715}*/
+   SCIP_SEPADATA* sepadata;
+
    assert( result != NULL );
 
    *result = SCIP_DIDNOTRUN;
@@ -1653,7 +1672,36 @@ SCIP_DECL_SEPAEXECLP(sepaExeclpAggregation)
    if( SCIPgetNLPBranchCands(scip) == 0 )
       return SCIP_OKAY;
 
+   sepadata = SCIPsepaGetData(sepa);
+   assert(sepadata != NULL);
+
+   /* exponential backoff on unproductive non-root tree calls */
+   if( depth > 0 && sepadata->treeskipcnt > 0 )
+   {
+      --sepadata->treeskipcnt;
+      return SCIP_OKAY;
+   }
+
    SCIP_CALL( separateCuts(scip, sepa, NULL, allowlocal, depth, result) );
+
+   if( depth > 0 )
+   {
+      if( *result == SCIP_SEPARATED || *result == SCIP_CUTOFF )
+      {
+         sepadata->treezerocalls = 0;
+         sepadata->treeskipcnt = 0;
+      }
+      else if( *result == SCIP_DIDNOTFIND )
+      {
+         if( sepadata->treezerocalls < INT_MAX )
+            ++sepadata->treezerocalls;
+         if( sepadata->treezerocalls >= 16 )
+         {
+            int shift = MIN(6, (sepadata->treezerocalls - 16) / 4);
+            sepadata->treeskipcnt = 1 << shift;
+         }
+      }
+   }
 
    return SCIP_OKAY;
 }
@@ -1707,6 +1755,8 @@ SCIP_RETCODE SCIPincludeSepaAggregation(
 
    /* create cmir separator data */
    SCIP_CALL( SCIPallocBlockMemory(scip, &sepadata) );
+   sepadata->treezerocalls = 0;
+   sepadata->treeskipcnt = 0;
 
    /* include dummy separators */
    SCIP_CALL( SCIPincludeSepaBasic(scip, &sepadata->flowcover, "flowcover", "separator for flowcover cuts", -100000, SEPA_FREQ, 0.0,
@@ -1735,6 +1785,7 @@ SCIP_RETCODE SCIPincludeSepaAggregation(
    /* set non-NULL pointers to callback methods */
    SCIP_CALL( SCIPsetSepaCopy(scip, sepa, sepaCopyAggregation) );
    SCIP_CALL( SCIPsetSepaFree(scip, sepa, sepaFreeAggregation) );
+   SCIP_CALL( SCIPsetSepaInitsol(scip, sepa, sepaInitsolAggregation) );
 
    /* mark main separator as a parent */
    SCIPsetSepaIsParentsepa(scip, sepa);
