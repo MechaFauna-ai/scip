@@ -1103,16 +1103,21 @@ SCIP_DECL_HEUREXEC(heurExecIntshifting) /*lint --e{715}*/
 
       /* Errors in the LP solver should not kill the overall solving process, if the LP is just needed for a heuristic.
        * Hence in optimized mode, the return code is caught and a warning is printed, only in debug mode, SCIP will stop.
+       * Bound LP iterations inversely by LP size so huge MIPs do not stall for tens of seconds in a single dive LP.
        */
-#ifdef NDEBUG
-      retstat = SCIPsolveDiveLP(scip, -1, &lperror, NULL);
-      if( retstat != SCIP_OKAY )
       {
-         SCIPwarningMessage(scip, "Error while solving LP in Intshifting heuristic; LP solve terminated with code <%d>\n",retstat);
-      }
+         SCIP_Longint nlpsize = MAX(1LL, (SCIP_Longint)SCIPgetNLPRows(scip) + (SCIP_Longint)SCIPgetNLPCols(scip));
+         int lpiterlim = (int)MAX(500LL, MIN(5000LL, 200000000LL / nlpsize));
+#ifdef NDEBUG
+         retstat = SCIPsolveDiveLP(scip, lpiterlim, &lperror, NULL);
+         if( retstat != SCIP_OKAY )
+         {
+            SCIPwarningMessage(scip, "Error while solving LP in Intshifting heuristic; LP solve terminated with code <%d>\n",retstat);
+         }
 #else
-      SCIP_CALL( SCIPsolveDiveLP(scip, -1, &lperror, NULL) );
+         SCIP_CALL( SCIPsolveDiveLP(scip, lpiterlim, &lperror, NULL) );
 #endif
+      }
 
       SCIPdebugMsg(scip, " -> new LP iterations: %" SCIP_LONGINT_FORMAT "\n", SCIPgetNLPIterations(scip));
       SCIPdebugMsg(scip, " -> error=%u, status=%d\n", lperror, SCIPgetLPSolstat(scip));
