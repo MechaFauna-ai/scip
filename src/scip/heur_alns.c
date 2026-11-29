@@ -2424,7 +2424,12 @@ SCIP_DECL_HEUREXEC(heurExecAlns)
       int depth = SCIPgetDepth(scip);
       int freqofs = SCIPheurGetFreqofs(heur);
       SCIP_Longint nlpiters = SCIPgetNLPIterations(scip);
-      SCIP_Bool efforttrigger = (depth > 0 && (nlpiters - heurdata->lastlpiters) >= EFFORT_LPITERS);
+      SCIP_Bool efforttrigger;
+
+      if( heurdata->lastlpiters < 0 )
+         heurdata->lastlpiters = nlpiters;
+
+      efforttrigger = (depth > 0 && (nlpiters - heurdata->lastlpiters) >= EFFORT_LPITERS);
 
       if( depth > 0 && SCIPheurGetFreq(heur) == 1
          && (depth < freqofs || ((depth - freqofs) % EFFORT_DEPTHFREQ) != 0) && !efforttrigger )
@@ -3983,7 +3988,7 @@ SCIP_DECL_HEURINITSOL(heurInitsolAlns)
    }
 
    heurdata->usednodes = 0;
-   heurdata->lastlpiters = SCIPgetNLPIterations(scip);
+   heurdata->lastlpiters = -1;
    heurdata->ninitneighborhoods = heurdata->nactiveneighborhoods;
 
    heurdata->lastcallsol = NULL;
