@@ -190,7 +190,6 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
    assert(conss != NULL);
 
    *result = SCIP_DIDNOTFIND;
-   presoldata->lastncliques = ncliques;
 
    candsize = 2 * nprobvars;
    SCIP_CALL( SCIPallocBufferArray(scip, &litvars, presoldata->maxconssize) );
@@ -523,7 +522,8 @@ SCIP_DECL_PRESOLEXEC(presolExecCliquelift)
       }
    }
 
-   presoldata->lastncliques = SCIPgetNCliques(scip);
+   if( work < presoldata->maxwork && totallifted < presoldata->maxtotalnewnnz && !SCIPisStopped(scip) )
+      presoldata->lastncliques = SCIPgetNCliques(scip);
 
  TERMINATE:
    SCIPfreeBufferArray(scip, &litseen);
