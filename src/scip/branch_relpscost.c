@@ -1011,6 +1011,26 @@ SCIP_Real expectedTreeSize(
 }
 
 /** decide if we continue strong branching based based on lookahead */
+/** returns effective strong branching LP iterations, adding per-call overhead on large LPs */
+static
+SCIP_Longint getEffectiveSBLPIterations(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_Longint          nlpsize             /**< sum of LP rows and columns */
+   )
+{
+   SCIP_Longint effiters = SCIPgetNStrongbranchLPIterations(scip);
+
+   if( nlpsize > 20000LL )
+   {
+      SCIP_Longint nnonrootsb = SCIPgetNStrongbranchs(scip) - SCIPgetNRootStrongbranchs(scip);
+
+      if( nnonrootsb > 0 )
+         effiters += 20LL * nnonrootsb;
+   }
+
+   return effiters;
+}
+
 static
 SCIP_Bool continueStrongBranchingLookahead(
    SCIP*                 scip,               /**< SCIP data structure */
@@ -1021,11 +1041,12 @@ SCIP_Bool continueStrongBranchingLookahead(
    int                   nbdchgs,            /**< number of bound changes found */
    int                   nbdconflicts,       /**< number of bound conflicts found */
    int                   maxbdchgs,          /**< maximal number of bound tightenings before the node is reevaluated */
-   SCIP_Longint          maxnsblpiterations  /**< maximal number of strong branching LP iterations */
+   SCIP_Longint          maxnsblpiterations, /**< maximal number of strong branching LP iterations */
+   SCIP_Longint          nlpsize             /**< sum of LP rows and columns */
    )
 {
    return candidx < ninitcands && lookahead < maxlookahead && nbdchgs + nbdconflicts < maxbdchgs
-               && (candidx < (int) maxlookahead || SCIPgetNStrongbranchLPIterations(scip) < maxnsblpiterations);
+               && (candidx < (int) maxlookahead || getEffectiveSBLPIterations(scip, nlpsize) < maxnsblpiterations);
 }
 
 /** Decide if we continue strong branching based on the estimation of the tree size given the current gains. */
@@ -1309,6 +1330,8 @@ SCIP_RETCODE execRelpscost(
       SCIP_Longint nlpiterationsquot;
       SCIP_Longint nsblpiterations;
       SCIP_Longint maxnsblpiterations;
+      SCIP_Longint nlpsize;
+      SCIP_Longint effsbiterofs;
       int bestsolidx;
       int maxbdchgs;
       int bestpscand;
@@ -1388,10 +1411,16 @@ SCIP_RETCODE execRelpscost(
          maxninitcands = 0;
 
       /* calculate maximal number of strong branching LP iterations; if we used too many, don't apply strong branching
-       * any more; also, if degeneracy is too high, don't run strong branching at this node
+       * any more; also, if degeneracy is too high, don't run strong branching at this node.
+       * On large LPs (> 20k rows+cols), scale down the flat iteration offset and charge per-call fixed SB overhead.
        */
+      nlpsize = (SCIP_Longint)SCIPgetNLPRows(scip) + (SCIP_Longint)SCIPgetNLPCols(scip);
+      effsbiterofs = branchruledata->sbiterofs;
+      if( nlpsize > 20000LL && effsbiterofs > 2000LL )
+         effsbiterofs = MAX(2000LL, (SCIP_Longint)((SCIP_Real)effsbiterofs * (20000.0 / (SCIP_Real)nlpsize)));
+
       nlpiterationsquot = (SCIP_Longint)(branchruledata->sbiterquot * SCIPgetNNodeLPIterations(scip));
-      maxnsblpiterations = nlpiterationsquot + branchruledata->sbiterofs;
+      maxnsblpiterations = nlpiterationsquot + effsbiterofs;
 
       /* as long as only few restarts have been performed, spend a smaller part of the LP iterations on strong branching;
        * the iterations spent at the root node are not counted against this budget
@@ -1403,7 +1432,7 @@ SCIP_RETCODE execRelpscost(
       }
 
       maxnsblpiterations += SCIPgetNRootStrongbranchLPIterations(scip);
-      nsblpiterations = SCIPgetNStrongbranchLPIterations(scip);
+      nsblpiterations = getEffectiveSBLPIterations(scip, nlpsize);
       if( nsblpiterations > maxnsblpiterations || degeneracyfactor >= 10.0 )
          maxninitcands = 0;
 
@@ -1781,7 +1810,7 @@ SCIP_RETCODE execRelpscost(
       bestuninitsbcand = -1;
       lookahead = 0.0;
 
-      for( i = 0; continueStrongBranchingLookahead(scip, i, ninitcands, lookahead, maxlookahead, nbdchgs, nbdconflicts, maxbdchgs, maxnsblpiterations) && continueStrongBranchingTreeSizeEstimation(scip, branchruledata, lookahead, maxlookahead); ++i )
+      for( i = 0; continueStrongBranchingLookahead(scip, i, ninitcands, lookahead, maxlookahead, nbdchgs, nbdconflicts, maxbdchgs, maxnsblpiterations, nlpsize) && continueStrongBranchingTreeSizeEstimation(scip, branchruledata, lookahead, maxlookahead); ++i )
       {
          SCIP_Real down;
          SCIP_Real up;
