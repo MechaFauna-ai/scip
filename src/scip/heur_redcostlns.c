@@ -80,9 +80,10 @@
 #define DEFAULT_TARGETFIXRATE 0.50
 #define DEFAULT_MINLURKRATIO  0.10
 #define DEFAULT_MINIMPROVE    0.01
-#define DEFAULT_MAXNODES      250LL
-#define DEFAULT_STALLNODES    100LL
-#define DEFAULT_MAXLPITER     25000LL
+#define DEFAULT_MAXNODES      150LL
+#define DEFAULT_STALLNODES    50LL
+#define DEFAULT_MAXLPITER     5000LL
+#define DEFAULT_MAXPROBESTEPS 512
 #define DEFAULT_LPLIMFAC      2.0
 #define DEFAULT_COPYCUTS      TRUE
 #define DEFAULT_LIFTDUALBOUND TRUE
@@ -215,6 +216,7 @@ SCIP_RETCODE solveSubscip(
 
    REDCOSTLNS_CALL( SCIPsetSeparating(subscip, SCIP_PARAMSETTING_OFF, TRUE) );
    REDCOSTLNS_CALL( SCIPsetPresolving(subscip, SCIP_PARAMSETTING_FAST, TRUE) );
+   REDCOSTLNS_CALL( SCIPsetHeuristics(subscip, SCIP_PARAMSETTING_FAST, TRUE) );
 
    if( SCIPfindNodesel(subscip, "estimate") != NULL && !SCIPisParamFixed(subscip, "nodeselection/estimate/stdpriority") )
    {
@@ -474,94 +476,99 @@ SCIP_DECL_HEUREXEC(heurExecRedcostlns)
    nfixedint = 0;
    liftedlb = globallb;
 
-   /* propagate sorted lurking fixings in probing mode */
+   /* propagate sorted lurking fixings in probing mode (capped to avoid long root stalls) */
    REDCOSTLNS_CALL( SCIPstartProbing(scip) );
 
-   for( i = 0; i < nlurk && !SCIPisStopped(scip); ++i )
    {
-      LURK_BOUND* lbnd = lurkptrs[i];
-      SCIP_VAR* var = lbnd->var;
-      SCIP_Bool cutoff = FALSE;
-      SCIP_Real currlb = SCIPvarGetLbLocal(var);
-      SCIP_Real currub = SCIPvarGetUbLocal(var);
-      int pdepth;
+      int nprobesteps = 0;
 
-      if( lbnd->lurkcutoff <= liftedlb + SCIPfeastol(scip) )
-         break;
-
-      if( lbnd->fixupper )
+      for( i = 0; i < nlurk && nprobesteps < DEFAULT_MAXPROBESTEPS && !SCIPisStopped(scip); ++i )
       {
-         if( currub <= lbnd->fixval + 0.5 )
-            continue;
-         if( currlb > lbnd->fixval + 0.5 )
+         LURK_BOUND* lbnd = lurkptrs[i];
+         SCIP_VAR* var = lbnd->var;
+         SCIP_Bool cutoff = FALSE;
+         SCIP_Real currlb = SCIPvarGetLbLocal(var);
+         SCIP_Real currub = SCIPvarGetUbLocal(var);
+         int pdepth;
+
+         if( lbnd->lurkcutoff <= liftedlb + SCIPfeastol(scip) )
+            break;
+
+         if( lbnd->fixupper )
          {
-            /* direct contradiction with previously propagated bounds */
+            if( currub <= lbnd->fixval + 0.5 )
+               continue;
+            if( currlb > lbnd->fixval + 0.5 )
+            {
+               /* direct contradiction with previously propagated bounds */
+               if( canlift )
+               {
+                  SCIP_Real safelb = lbnd->lurkcutoff - 1e-5 * MAX(1.0, REALABS(lbnd->lurkcutoff));
+                  if( safelb > liftedlb && safelb < cutoffbound )
+                     liftedlb = safelb;
+               }
+               break;
+            }
+         }
+         else
+         {
+            if( currlb >= lbnd->fixval - 0.5 )
+               continue;
+            if( currub < lbnd->fixval - 0.5 )
+            {
+               if( canlift )
+               {
+                  SCIP_Real safelb = lbnd->lurkcutoff - 1e-5 * MAX(1.0, REALABS(lbnd->lurkcutoff));
+                  if( safelb > liftedlb && safelb < cutoffbound )
+                     liftedlb = safelb;
+               }
+               break;
+            }
+         }
+
+         if( SCIPgetDepth(scip) >= SCIP_MAXTREEDEPTH )
+            break;
+
+         pdepth = SCIPgetProbingDepth(scip);
+         REDCOSTLNS_CALL( SCIPnewProbingNode(scip) );
+         ++nprobesteps;
+
+         if( lbnd->fixupper )
+         {
+            REDCOSTLNS_CALL( SCIPchgVarUbProbing(scip, var, lbnd->fixval) );
+         }
+         else
+         {
+            REDCOSTLNS_CALL( SCIPchgVarLbProbing(scip, var, lbnd->fixval) );
+         }
+
+         REDCOSTLNS_CALL( SCIPpropagateProbing(scip, 2, &cutoff, NULL) );
+         if( cutoff )
+         {
             if( canlift )
             {
                SCIP_Real safelb = lbnd->lurkcutoff - 1e-5 * MAX(1.0, REALABS(lbnd->lurkcutoff));
                if( safelb > liftedlb && safelb < cutoffbound )
                   liftedlb = safelb;
             }
+            REDCOSTLNS_CALL( SCIPbacktrackProbing(scip, pdepth) );
             break;
          }
-      }
-      else
-      {
-         if( currlb >= lbnd->fixval - 0.5 )
-            continue;
-         if( currub < lbnd->fixval - 0.5 )
+
+         /* check fixing rate every 16 applied probing steps */
+         if( (nprobesteps & 15) == 0 )
          {
-            if( canlift )
+            int k;
+            int cnt = 0;
+
+            for( k = 0; k < ntotalint; ++k )
             {
-               SCIP_Real safelb = lbnd->lurkcutoff - 1e-5 * MAX(1.0, REALABS(lbnd->lurkcutoff));
-               if( safelb > liftedlb && safelb < cutoffbound )
-                  liftedlb = safelb;
+               if( SCIPvarGetUbLocal(vars[k]) - SCIPvarGetLbLocal(vars[k]) < 0.5 )
+                  ++cnt;
             }
-            break;
+            if( (SCIP_Real)cnt >= heurdata->targetfixrate * (SCIP_Real)ntotalint )
+               break;
          }
-      }
-
-      if( SCIPgetDepth(scip) >= SCIP_MAXTREEDEPTH )
-         break;
-
-      pdepth = SCIPgetProbingDepth(scip);
-      REDCOSTLNS_CALL( SCIPnewProbingNode(scip) );
-
-      if( lbnd->fixupper )
-      {
-         REDCOSTLNS_CALL( SCIPchgVarUbProbing(scip, var, lbnd->fixval) );
-      }
-      else
-      {
-         REDCOSTLNS_CALL( SCIPchgVarLbProbing(scip, var, lbnd->fixval) );
-      }
-
-      REDCOSTLNS_CALL( SCIPpropagateProbing(scip, 2, &cutoff, NULL) );
-      if( cutoff )
-      {
-         if( canlift )
-         {
-            SCIP_Real safelb = lbnd->lurkcutoff - 1e-5 * MAX(1.0, REALABS(lbnd->lurkcutoff));
-            if( safelb > liftedlb && safelb < cutoffbound )
-               liftedlb = safelb;
-         }
-         REDCOSTLNS_CALL( SCIPbacktrackProbing(scip, pdepth) );
-         break;
-      }
-
-      /* check fixing rate every 16 applied fixings */
-      if( (i & 15) == 15 )
-      {
-         int k;
-         int cnt = 0;
-
-         for( k = 0; k < ntotalint; ++k )
-         {
-            if( SCIPvarGetUbLocal(vars[k]) - SCIPvarGetLbLocal(vars[k]) < 0.5 )
-               ++cnt;
-         }
-         if( (SCIP_Real)cnt >= heurdata->targetfixrate * (SCIP_Real)ntotalint )
-            break;
       }
    }
 
