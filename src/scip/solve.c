@@ -4152,11 +4152,13 @@ SCIP_RETCODE priceAndCutLoop(
                   {
                      SCIP_Bool stalling;
                      SCIP_Longint rounditers = stat->nlpiterations - roundstartiters;
+                     SCIP_Longint nlpsize = MAX(20000LL, (SCIP_Longint)SCIPlpGetNRows(lp) + (SCIP_Longint)SCIPlpGetNCols(lp));
                      SCIP_Bool heavyrootround;
 
                      rootsepaiters += rounditers;
                      heavyrootround = root && set->sepa_maxstallroundsroot >= 0
-                        && rounditers >= 5000LL && rootsepaiters >= 30000LL;
+                        && (SCIP_Real)rounditers * (SCIP_Real)nlpsize >= 1.0e8
+                        && (SCIP_Real)rootsepaiters * (SCIP_Real)nlpsize >= 6.0e8;
 
                      /* propagation might have changed the best bound of loose variables, thereby changing the loose objective value
                       * which is added to the LP value; because of the loose status, the LP might not be reoptimized, but the lower
@@ -4207,7 +4209,8 @@ SCIP_RETCODE priceAndCutLoop(
                             ((objreldiff <= 1e-04 &&
                                (heavyrootround || nfracs >= (0.9 - 0.1 * nsepastallrounds) * stallnfracs))
                             || (root && set->sepa_maxstallroundsroot >= 0
-                               && rootsepaiters >= 150000LL && stat->nseparounds >= 20 && objreldiff <= 1e-02)));
+                               && (SCIP_Real)rootsepaiters * (SCIP_Real)nlpsize >= 3.0e9
+                               && stat->nseparounds >= 20 && objreldiff <= 1e-02)));
 
                         stalllpobjval = lpobjval;
                         stallnfracs = nfracs;
