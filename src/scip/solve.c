@@ -3673,8 +3673,14 @@ SCIP_RETCODE cutpoolSeparate(
    int effpoolfreq;
 
    effpoolfreq = set->sepa_poolfreq;
-   if( effpoolfreq > 1 && !root && SCIPlpGetNRows(lp) <= 300 && SCIPlpGetNCols(lp) <= 300 )
-      effpoolfreq = 1;
+   if( effpoolfreq > 1 && !root )
+   {
+      if( SCIPlpGetNRows(lp) <= 300 && SCIPlpGetNCols(lp) <= 300 )
+         effpoolfreq = 1;
+      else if( !cutpoolisdelayed && SCIPlpGetNRows(lp) <= 2000 && SCIPlpGetNCols(lp) <= 5000
+         && SCIPcutpoolGetNCuts(cutpool) <= 2000 )
+         effpoolfreq = MIN(effpoolfreq, 2);
+   }
 
    if( (effpoolfreq == 0 && actdepth == 0)
       || (effpoolfreq > 0 && actdepth % effpoolfreq == 0) )
