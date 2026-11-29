@@ -10656,9 +10656,9 @@ SCIP_RETCODE tightenWeights(
             assert(clqpart[w] <= w);
 #endif
 
-         /* avoid blowing up the constraint count on large big-M knapsacks with many singleton cliques */
-         if( nclq > 200
-            || (nclq > 50 && (SCIP_Longint)SCIPgetNConss(scip) + nclq > MAX(10000LL, 3LL * (SCIP_Longint)SCIPgetNOrigConss(scip))) )
+         /* avoid blowing up the constraint count on large big-M knapsacks or cumulative disaggregation */
+         if( nclq > 500
+            || (SCIP_Longint)SCIPgetNConss(scip) + nclq > MAX(25000LL, 4LL * (SCIP_Longint)SCIPgetNOrigConss(scip)) )
          {
             SCIPfreeBufferArray(scip, &clqpart);
             return SCIP_OKAY;
