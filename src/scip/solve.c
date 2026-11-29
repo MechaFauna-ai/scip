@@ -3670,8 +3670,14 @@ SCIP_RETCODE cutpoolSeparate(
    SCIP_Bool*            cutoff              /**< pointer to store if a cutoff was detected */
    )
 {
-   if( (set->sepa_poolfreq == 0 && actdepth == 0)
-      || (set->sepa_poolfreq > 0 && actdepth % set->sepa_poolfreq == 0) )
+   int effpoolfreq;
+
+   effpoolfreq = set->sepa_poolfreq;
+   if( effpoolfreq > 1 && !root && SCIPlpGetNRows(lp) <= 300 && SCIPlpGetNCols(lp) <= 300 )
+      effpoolfreq = 1;
+
+   if( (effpoolfreq == 0 && actdepth == 0)
+      || (effpoolfreq > 0 && actdepth % effpoolfreq == 0) )
    {
       SCIP_RESULT result;
 
