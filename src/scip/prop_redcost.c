@@ -101,6 +101,7 @@ struct SCIP_PropData
    SCIP_Real             maxredcost;         /**< maximum reduced cost of a single binary variable */
    SCIP_Real             lastcutoffbound;    /**< last cutoff bound for which binary variables were propagated */
    SCIP_Real             lastexeccutoff;     /**< cutoff bound of the last completed propagation scan */
+   SCIP_Real             lastexeclpobj;      /**< LP objective value of the last completed propagation scan */
    SCIP_Longint          lastexeclp;         /**< LP count of the last completed propagation scan */
    SCIP_Longint          lastexecnode;       /**< node number of the last completed propagation scan */
    int                   lastexecrun;        /**< run number of the last completed propagation scan */
@@ -582,6 +583,7 @@ SCIP_DECL_PROPINITSOL(propInitsolRedcost)
    propdata->maxredcost = 0.0;
    propdata->lastcutoffbound = SCIP_INVALID;
    propdata->lastexeccutoff = SCIP_INVALID;
+   propdata->lastexeclpobj = SCIP_INVALID;
    propdata->lastexeclp = -1;
    propdata->lastexecnode = -1;
    propdata->lastexecrun = -1;
@@ -686,9 +688,16 @@ SCIP_DECL_PROPEXEC(propExecRedcost)
 
    /* skip redundant re-scans on the exact same LP solution, node, and run when cutoffbound did not tighten
     * (disabled when useimplics is active because external domain changes can alter implied reduced costs)
+    *
+    * SCIPgetNLPs() does not count LP resolves with zero iterations, so the LP objective value is part of the key as
+    * well: such a resolve keeps the basis and thus the reduced costs, and a bound change on a nonbasic column with
+    * nonzero reduced cost always changes the objective value; continuous propagation is excluded because it also
+    * depends on the maximal primal solution value of the column, which can change without changing the objective
     */
    if( !propdata->useimplics
+      && !propdata->continuous
       && propdata->lastexeclp == SCIPgetNLPs(scip)
+      && propdata->lastexeclpobj == lpobjval /*lint !e777*/
       && propdata->lastexecnode == SCIPnodeGetNumber(SCIPgetCurrentNode(scip))
       && propdata->lastexecrun == SCIPgetNRuns(scip)
       && propdata->lastexeccutoff != SCIP_INVALID /*lint !e777*/
@@ -745,6 +754,7 @@ SCIP_DECL_PROPEXEC(propExecRedcost)
          propdata->maxredcostinit = TRUE;
       }
       propdata->lastexeclp = SCIPgetNLPs(scip);
+      propdata->lastexeclpobj = lpobjval;
       propdata->lastexecnode = SCIPnodeGetNumber(SCIPgetCurrentNode(scip));
       propdata->lastexecrun = SCIPgetNRuns(scip);
       propdata->lastexeccutoff = cutoffbound;
